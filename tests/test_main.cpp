@@ -1,0 +1,242 @@
+// Tests for target discovery and build watching. Each test builds the files it reads in a temporary folder:
+// CMake File API replies shaped like a Ninja build on macOS and a Visual Studio build on Windows.
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+
+#include "discovery.h"
+#include "watch.h"
+
+namespace {
+
+using namespace hotload;
+int failures = 0;
+
+#define CHECK(cond)                                                                       \
+    do {                                                                                  \
+        if (!(cond)) {                                                                    \
+            ++failures;                                                                   \
+            std::cerr << __FILE__ << ":" << __LINE__ << ": CHECK failed: " #cond << "\n"; \
+        }                                                                                 \
+    } while (0)
+
+void write(const fs::path& p, const std::string& text) {
+    fs::create_directories(p.parent_path());
+    std::ofstream(p, std::ios::binary) << text;
+}
+
+// A path as JSON and CMakeCache.txt hold it: forward slashes on every platform, as CMake writes them.
+std::string jp(const fs::path& p) { return utf8(p.generic_u8string()); }
+
+fs::path temp_dir(const std::string& name) {
+    const fs::path d = fs::temp_directory_path() / ("juce-hotload-test-" + name);
+    fs::remove_all(d);
+    fs::create_directories(d);
+    return d;
+}
+
+std::string target_json(const std::string& name, const std::string& type, const std::string& artifact) {
+    std::string j = R"({"name":")" + name + R"(","type":")" + type + R"(")";
+    // Several artifacts, separated by '|'.
+    if (!artifact.empty()) {
+        std::string list;
+        size_t from = 0;
+        for (;;) {
+            const auto bar = artifact.find('|', from);
+            list += std::string(list.empty() ? "" : ",") + R"({"path":")" + artifact.substr(from, bar - from) + R"("})";
+            if (bar == std::string::npos) break;
+            from = bar + 1;
+        }
+        j += R"(,"artifacts":[)" + list + "]";
+    }
+    return j + "}";
+}
+
+// A build folder with a reply to this tool's query: `configs` names the configurations, and each gets the
+// targets from `targets` (name, type, artifact path with {C} for the configuration).
+struct T { std::string name, type, artifact; };
+fs::path fake_build(const fs::path& root, const std::vector<std::string>& configs, const std::vector<T>& targets) {
+    const fs::path src = root / "proj", build = src / "build";
+    write(src / "CMakeLists.txt", "project(x)\n");
+    write(build / "CMakeCache.txt", "CMAKE_HOME_DIRECTORY:INTERNAL=" + jp(src) +
+                                        "\nCMAKE_GENERATOR:INTERNAL=Ninja\nCMAKE_COMMAND:INTERNAL=cmake\n");
+    const fs::path reply = build / ".cmake" / "api" / "v1" / "reply";
+    std::string confs;
+    for (const auto& c : configs) {
+        std::string ts;
+        for (const auto& t : targets) {
+            std::string art = t.artifact;
+            for (auto pos = art.find("{C}"); pos != std::string::npos; pos = art.find("{C}"))
+                art.replace(pos, 3, c);
+            const std::string file = "target-" + t.name + "-" + c + ".json";
+            write(reply / file, target_json(t.name, t.type, art));
+            ts += std::string(ts.empty() ? "" : ",") + R"({"name":")" + t.name + R"(","jsonFile":")" + file + R"("})";
+        }
+        confs += std::string(confs.empty() ? "" : ",") + R"({"name":")" + c + R"(","targets":[)" + ts + "]}";
+    }
+    write(reply / "codemodel-v2-1.json", R"({"paths":{"build":")" + jp(build) + R"(","source":")" + jp(src) +
+                                             R"("},"configurations":[)" + confs + "]}");
+    write(reply / "index-2026-01-01T00-00-00-0000.json",
+          R"({"reply":{"client-juce-hotload":{"query.json":{"responses":[{"kind":"codemodel","jsonFile":"codemodel-v2-1.json"}]}}}})");
+    return src;
+}
+
+void test_mac_ninja() {
+    const fs::path root = temp_dir("mac");
+    const fs::path src = fake_build(root, {"Debug"}, {
+        {"MyPlugin", "STATIC_LIBRARY", "MyPlugin_artefacts/{C}/libMy Plugin_SharedCode.a"},
+        {"MyPlugin_VST3", "MODULE_LIBRARY", "MyPlugin_artefacts/{C}/VST3/My Plugin.vst3/Contents/MacOS/My Plugin"},
+        {"MyPlugin_CLAP", "MODULE_LIBRARY", "MyPlugin_artefacts/{C}/CLAP/My Plugin.clap/Contents/MacOS/My Plugin"},
+        {"MyPlugin_AU", "MODULE_LIBRARY", "MyPlugin_artefacts/{C}/AU/My Plugin.component/Contents/MacOS/My Plugin"},
+        {"MyPlugin_Standalone", "EXECUTABLE", "MyPlugin_artefacts/{C}/Standalone/My Plugin.app/Contents/MacOS/My Plugin"},
+        {"MyPlugin_vst3_helper", "UTILITY", ""},
+        {"juceaide", "EXECUTABLE", "JUCE/tools/juceaide"},
+    });
+    const auto dirs = find_build_dirs(src);
+    CHECK(dirs.size() == 1);
+    if (dirs.empty()) return;
+    std::string err;
+    const auto arts = plugin_artifacts(read_artifacts(dirs[0].build, &err));
+    CHECK(err.empty());
+    CHECK(arts.size() == 4);   // VST3, CLAP, AU, Standalone; not the shared code, helper or juceaide
+    for (const auto& a : arts) {
+        CHECK(a.plugin == "MyPlugin");
+        CHECK(a.config == "Debug");
+    }
+    if (arts.size() == 4) {
+        CHECK(arts[0].format == Format::VST3);
+        CHECK(arts[0].bundle.filename() == "My Plugin.vst3");
+        CHECK(arts[1].format == Format::CLAP);
+        CHECK(arts[1].bundle.filename() == "My Plugin.clap");
+        CHECK(arts[2].format == Format::AU);
+        CHECK(arts[3].format == Format::Standalone);
+        CHECK(arts[3].bundle.filename() == "My Plugin.app");
+    }
+}
+
+void test_windows_visual_studio() {
+    const fs::path root = temp_dir("win");
+    const fs::path src = fake_build(root, {"Debug", "Release"}, {
+        {"MyPlugin_VST3", "MODULE_LIBRARY",
+         "MyPlugin_artefacts/{C}/VST3/My Plugin.vst3/Contents/x86_64-win/My Plugin.vst3|"
+         "MyPlugin_artefacts/{C}/VST3/My Plugin.vst3/Contents/x86_64-win/My Plugin.pdb"},
+        {"MyPlugin_CLAP", "MODULE_LIBRARY", "MyPlugin_artefacts/{C}/CLAP/My Plugin.clap"},
+    });
+    std::string err;
+    const auto arts = plugin_artifacts(read_artifacts(find_build_dirs(src).at(0).build, &err));
+    CHECK(arts.size() == 4);   // two formats x two configurations; the .pdb dropped
+    if (arts.size() == 4) {
+        CHECK(arts[0].format == Format::VST3 && arts[0].config == "Debug");
+        CHECK(arts[0].bundle.filename() == "My Plugin.vst3");
+        CHECK(arts[0].bundle.parent_path().filename() == "VST3");   // the folder, not the file inside it
+        CHECK(arts[1].config == "Release");
+        CHECK(arts[2].format == Format::CLAP);
+        CHECK(arts[2].bundle == arts[2].binary);                      // a Windows CLAP is a single file
+    }
+}
+
+void test_no_reply_yet() {
+    const fs::path root = temp_dir("noreply");
+    write(root / "proj" / "build" / "CMakeCache.txt", "CMAKE_HOME_DIRECTORY:INTERNAL=" + jp(root / "proj") + "\n");
+    const auto dirs = find_build_dirs(root / "proj");
+    CHECK(dirs.size() == 1);
+    CHECK(reply_index(dirs.at(0).build).empty());
+    CHECK(write_query(dirs.at(0).build));
+    CHECK(!write_query(dirs.at(0).build));   // already there
+    std::string err;
+    CHECK(read_artifacts(dirs.at(0).build, &err).empty());
+    CHECK(!err.empty());
+}
+
+void test_other_projects_build_ignored() {
+    const fs::path root = temp_dir("other");
+    write(root / "proj" / "CMakeLists.txt", "");
+    write(root / "proj" / "vendor" / "build" / "CMakeCache.txt", "CMAKE_HOME_DIRECTORY:INTERNAL=/somewhere/else\n");
+    CHECK(find_build_dirs(root / "proj").empty());
+}
+
+void test_module_info_json5() {
+    const fs::path root = temp_dir("moduleinfo");
+    const fs::path b = root / "X.vst3";
+    write(b / "Contents" / "Resources" / "moduleinfo.json", R"({
+  "Name": "X, the plugin",
+  "Version": "1.2.3",
+  "Factory Info": { "Vendor": "Night Songs", "Flags": { "Unicode": true, }, },
+  "Classes": [
+    { "CID": "AAAA", "Category": "Component Controller Class", },
+    { "CID": "ABCDEF019182FAEB4A75636544656D30", "Category": "Audio Module Class", "Sub Categories": [ "Fx", ], },
+  ],
+})");
+    const auto m = read_module_info(b);
+    CHECK(m.has_value());
+    if (m) {
+        CHECK(m->name == "X, the plugin");   // a comma inside a string is kept
+        CHECK(m->vendor == "Night Songs");
+        CHECK(m->audio_class_id == "ABCDEF019182FAEB4A75636544656D30");
+    }
+}
+
+void test_plugin_of_target() {
+    CHECK(plugin_of_target("Synth_VST3") == "Synth");
+    CHECK(plugin_of_target("Synth_Standalone") == "Synth");
+    CHECK(plugin_of_target("Synth") == "Synth");
+    CHECK(plugin_of_target("_VST3") == "_VST3");
+}
+
+void test_build_watch() {
+    using namespace std::chrono_literals;
+    using E = BuildWatch::Event;
+    BuildWatch w(500ms);
+    const auto t0 = BuildWatch::Clock::now();
+    Snapshot built{true, 100, 1000, 3};
+    w.baseline(built);
+    CHECK(w.step(built, t0) == E::None);                  // what was there at the start is not news
+    CHECK(w.step(built, t0 + 2s) == E::None);
+
+    Snapshot linking{true, 200, 400, 3};
+    CHECK(w.step(linking, t0 + 3s) == E::Started);
+    Snapshot linked{true, 210, 1200, 3};
+    CHECK(w.step(linked, t0 + 3100ms) == E::None);        // still changing
+    CHECK(w.step(linked, t0 + 3300ms) == E::None);        // not settled yet
+    CHECK(w.step(linked, t0 + 3700ms) == E::Ready);
+    CHECK(w.step(linked, t0 + 5s) == E::None);            // reported once
+
+    CHECK(w.step(Snapshot{}, t0 + 6s) == E::Removed);     // a clean build
+    CHECK(w.step(Snapshot{}, t0 + 7s) == E::None);
+    CHECK(w.step(linked, t0 + 8s) == E::Started);
+    CHECK(w.step(linked, t0 + 9s) == E::Ready);           // the same build back counts as a build
+}
+
+void test_snapshot_sees_changes() {
+    const fs::path root = temp_dir("snap");
+    const fs::path b = root / "P.vst3";
+    CHECK(!snapshot(b).exists);
+    write(b / "Contents" / "MacOS" / "P", "abc");
+    const auto s1 = snapshot(b);
+    CHECK(s1.exists && s1.files == 1 && s1.bytes == 3);
+    write(b / "Contents" / "Resources" / "moduleinfo.json", "{}");
+    CHECK(!(snapshot(b) == s1));
+}
+
+}   // namespace
+
+int main() {
+    test_mac_ninja();
+    test_windows_visual_studio();
+    test_no_reply_yet();
+    test_other_projects_build_ignored();
+    test_module_info_json5();
+    test_plugin_of_target();
+    test_build_watch();
+    test_snapshot_sees_changes();
+    if (failures) {
+        std::cerr << failures << " check(s) failed\n";
+        return 1;
+    }
+    std::cout << "all tests passed\n";
+    return 0;
+}
