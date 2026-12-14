@@ -8,6 +8,7 @@
 #include <iostream>
 #include <string>
 
+#include "copies.h"
 #include "discovery.h"
 #include "watch.h"
 
@@ -222,9 +223,38 @@ void test_snapshot_sees_changes() {
     CHECK(!(snapshot(b) == s1));
 }
 
+void test_build_copies() {
+    const fs::path root = temp_dir("copies");
+    const fs::path bundle = root / "build" / "My Plugin.vst3";
+    write(bundle / "Contents" / "MacOS" / "My Plugin", "v1");
+    fs::path c1, c2;
+    {
+        BuildCopies copies(root / "copies");
+        std::string err;
+        c1 = copies.copy(bundle, &err);
+        CHECK(err.empty());
+        CHECK(c1.filename() == "My Plugin.vst3");
+        CHECK(fs::exists(c1 / "Contents" / "MacOS" / "My Plugin"));
+        write(bundle / "Contents" / "MacOS" / "My Plugin", "v2");   // the next build
+        c2 = copies.copy(bundle, &err);
+        CHECK(c2 != c1 && fs::exists(c2));
+        std::ifstream in(c2 / "Contents" / "MacOS" / "My Plugin");
+        std::string text;
+        in >> text;
+        CHECK(text == "v2");
+        copies.prune({c2});
+        CHECK(!fs::exists(c1));
+        CHECK(fs::exists(c2));
+        CHECK(copies.copy(root / "missing.vst3", &err).empty() && !err.empty());
+    }
+    CHECK(!fs::exists(c2));   // the run's copies go when it ends
+    CHECK(fs::exists(bundle)); // and the build itself is never touched
+}
+
 }   // namespace
 
 int main() {
+    test_build_copies();
     test_mac_ninja();
     test_windows_visual_studio();
     test_no_reply_yet();
