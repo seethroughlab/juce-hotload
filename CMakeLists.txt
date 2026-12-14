@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
-project(juce_hotload VERSION 0.0.1 LANGUAGES CXX)
+# macOS 14.4: the helper and the app wake each other with os_sync_wait_on_address.
+set(CMAKE_OSX_DEPLOYMENT_TARGET "14.4" CACHE STRING "Oldest macOS supported")
+project(juce_hotload VERSION 0.0.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -26,6 +28,26 @@ FetchContent_Declare(clap
     SOURCE_SUBDIR  _no_clap_cmake)
 FetchContent_MakeAvailable(vst3sdk clap)
 
+# miniaudio (public domain or MIT-0): the app's sound card, on CoreAudio and WASAPI.
+FetchContent_Declare(miniaudio
+    URL https://github.com/mackron/miniaudio/archive/refs/tags/0.11.26.tar.gz
+    URL_HASH SHA256=838ba55a21c9142adf7b76bdc4351e5cd8b7ae128f46b25ec25f94ae9969c600
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    SOURCE_SUBDIR _no_miniaudio_cmake)
+FetchContent_MakeAvailable(miniaudio)
+
+# The shared-memory audio path, used by both the app and the helper.
+add_library(hotload_ipc STATIC src/ipc.cpp)
+target_include_directories(hotload_ipc PUBLIC src)
+if(WIN32)
+    target_link_libraries(hotload_ipc PUBLIC avrt)
+endif()
+if(MSVC)
+    target_compile_options(hotload_ipc PRIVATE /W4 /utf-8)
+else()
+    target_compile_options(hotload_ipc PRIVATE -Wall -Wextra)
+endif()
+
 add_library(hotload_core STATIC src/discovery.cpp src/watch.cpp src/copies.cpp)
 target_include_directories(hotload_core PUBLIC src)
 target_link_libraries(hotload_core PUBLIC nlohmann_json::nlohmann_json)
@@ -40,7 +62,7 @@ add_executable(juce-hotload-helper
     helper/main.cpp helper/module.cpp helper/vst3_plugin.cpp helper/vst3_iids.cpp helper/clap_plugin.cpp
     ${vst3sdk_SOURCE_DIR}/pluginterfaces/base/coreiids.cpp)
 target_include_directories(juce-hotload-helper PRIVATE helper ${vst3sdk_SOURCE_DIR} ${clap_SOURCE_DIR}/include)
-target_link_libraries(juce-hotload-helper PRIVATE nlohmann_json::nlohmann_json)
+target_link_libraries(juce-hotload-helper PRIVATE nlohmann_json::nlohmann_json hotload_ipc)
 if(APPLE)
     target_link_libraries(juce-hotload-helper PRIVATE "-framework CoreFoundation")
 elseif(UNIX)
@@ -52,13 +74,28 @@ else()
     target_compile_options(juce-hotload-helper PRIVATE -Wall -Wextra)
 endif()
 
+add_library(hotload_live STATIC src/live.cpp src/pattern.cpp src/helper_process.cpp src/miniaudio_impl.c)
+target_include_directories(hotload_live PUBLIC src PRIVATE ${miniaudio_SOURCE_DIR})
+target_link_libraries(hotload_live PUBLIC hotload_ipc nlohmann_json::nlohmann_json)
+if(APPLE)
+    target_link_libraries(hotload_live PUBLIC "-framework CoreFoundation" "-framework CoreAudio" "-framework AudioToolbox")
+elseif(UNIX)
+    target_link_libraries(hotload_live PUBLIC dl pthread m)
+endif()
+if(MSVC)
+    target_compile_options(hotload_live PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4> /utf-8)
+else()
+    target_compile_options(hotload_live PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
+endif()
+
 add_executable(juce-hotload src/main.cpp)
-target_link_libraries(juce-hotload PRIVATE hotload_core)
+target_link_libraries(juce-hotload PRIVATE hotload_core hotload_live)
+add_dependencies(juce-hotload juce-hotload-helper)
 
 include(CTest)
 if(BUILD_TESTING)
     add_executable(hotload_tests tests/test_main.cpp)
-    target_link_libraries(hotload_tests PRIVATE hotload_core)
+    target_link_libraries(hotload_tests PRIVATE hotload_core hotload_live)
     add_test(NAME hotload_tests COMMAND hotload_tests)
 
     # A tiny CLAP synth for the helper's tests: a plain file named .clap, as on Windows.
@@ -69,4 +106,7 @@ if(BUILD_TESTING)
     add_test(NAME helper_tests
         COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/helper_test.py
                 $<TARGET_FILE:juce-hotload-helper> $<TARGET_FILE:test_sine_clap>)
+    add_test(NAME live_tests
+        COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/live_test.py
+                $<TARGET_FILE:juce-hotload> $<TARGET_FILE:test_sine_clap>)
 endif()

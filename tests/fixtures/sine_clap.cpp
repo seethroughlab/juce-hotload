@@ -2,9 +2,12 @@
 // trips can be checked. Not a real plugin; just enough for a host to load, play and restore.
 #include <clap/clap.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <thread>
 
 namespace {
 
@@ -90,7 +93,19 @@ void handle(Sine* s, const clap_event_header* h) {
     }
 }
 
+// Misbehaviour on request, for the live tests: JHL_TEST_SLOW_MS makes every block that slow, and
+// JHL_TEST_CRASH_AFTER crashes the process after that many blocks.
+int env_int(const char* name) {
+    const char* v = std::getenv(name);
+    return v ? std::atoi(v) : 0;
+}
+
 clap_process_status p_process(const clap_plugin* p, const clap_process* pr) {
+    static const int slow_ms = env_int("JHL_TEST_SLOW_MS");
+    static const int crash_after = env_int("JHL_TEST_CRASH_AFTER");
+    static int blocks = 0;
+    if (slow_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(slow_ms));
+    if (crash_after > 0 && ++blocks > crash_after) std::abort();
     Sine* s = self(p);
     const uint32_t n = pr->frames_count;
     const uint32_t nev = pr->in_events->size(pr->in_events);

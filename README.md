@@ -24,6 +24,11 @@ Built so far: **finding your plugin, noticing new builds** (milestone 1), and **
   saves and restores its state, driven by one JSON object per line on stdin/stdout. A new build gets a new helper:
   plugin code is never unloaded in place. Anything the plugin prints goes to stderr, never into the protocol.
 - **Loads a copy, never the build itself,** so the build folder is never locked (Windows) or cached (macOS).
+- **Plays it live.** `play` opens your sound card and runs the plugin in its helper, one block at a time through
+  shared memory. The helper gets most of each block's time and no more: a late block plays as silence, and a
+  crashed plugin is reported, while the app keeps running. An instrument plays a looping pattern (`chord`, `arp`,
+  `bass`, `climb` across the whole range, or `hit` on every beat), with tempo and position for plugins that sync
+  to the host. An effect gets a test signal (`pulse` on every beat, `sine`, `noise`).
 
 ## Use
 
@@ -37,6 +42,14 @@ juce-hotload watch path/to/your/project --config Debug --json
 
 The first time, the tool adds its query to the build folder and re-runs CMake's configure on it (with the
 build folder's own cmake and cache) so CMake answers. `--no-configure` leaves that to you.
+
+Play a build (the path of a `.vst3` or `.clap`); it prints, each second, how many blocks were on time, the slowest
+block as a share of its time, and the peak level:
+
+```
+juce-hotload play "path/to/My Synth.vst3" --pattern arp --tempo 110
+juce-hotload play "path/to/My Effect.vst3" --input pulse --block 128
+```
 
 The helper can be tried by hand:
 
@@ -54,15 +67,17 @@ cmake --build build
 ctest --test-dir build
 ```
 
-C++20, CMake 3.22+, Python 3 for the helper's tests. Dependencies, all MIT and fetched at configure:
-[nlohmann/json](https://github.com/nlohmann/json), the [VST3 SDK](https://github.com/steinbergmedia/vst3sdk)'s
-interfaces, and the [CLAP](https://github.com/free-audio/clap) headers. The tests include a tiny CLAP synth, so
-they need no third-party plugin; `JUCE_HOTLOAD_TEST_VST3=path/to/X.vst3` adds a VST3 to them.
+C++20, CMake 3.22+, Python 3 for the tests; macOS 14.4 or later, or Windows 10 or later. Dependencies, fetched at
+configure: [nlohmann/json](https://github.com/nlohmann/json), the
+[VST3 SDK](https://github.com/steinbergmedia/vst3sdk)'s interfaces and the [CLAP](https://github.com/free-audio/clap)
+headers (all MIT), and [miniaudio](https://github.com/mackron/miniaudio) for the sound card (public domain or
+MIT-0). The tests include a tiny CLAP synth and play it on miniaudio's null device, so they need no third-party
+plugin and no sound card; `JUCE_HOTLOAD_TEST_VST3=path/to/X.vst3` adds a VST3 to them.
 
 ## Not yet
 
-Live audio through shared memory, reloading on each build, the plugin's window, MIDI and patterns, Projucer
-projects: see the design doc.
+Reloading on each build, the plugin's window, MIDI from a keyboard, audio input for effects, `.mid` files as
+patterns, Projucer projects: see the design doc.
 
 ## Licence
 
