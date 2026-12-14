@@ -61,8 +61,8 @@ public:
 
 protected:
     template <class I>
-    bool offer(const TUID iid, void** obj) {
-        if (same(iid, I::iid) || same(iid, FUnknown::iid)) {
+    bool offer(const TUID want, void** obj) {
+        if (same(want, I::iid) || same(want, FUnknown::iid)) {
             addRef();
             *obj = static_cast<I*>(this);
             return true;
@@ -86,8 +86,8 @@ class MemoryStream : public HostObject<IBStream> {
 public:
     MemoryStream() = default;
     explicit MemoryStream(std::vector<uint8_t> data) : data_(std::move(data)) {}
-    tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
-        return offer<IBStream>(iid, obj) ? kResultOk : (*obj = nullptr, kNoInterface);
+    tresult PLUGIN_API queryInterface(const TUID want, void** obj) override {
+        return offer<IBStream>(want, obj) ? kResultOk : (*obj = nullptr, kNoInterface);
     }
     tresult PLUGIN_API read(void* buffer, int32 n, int32* got) override {
         const int64 avail = static_cast<int64>(data_.size()) - pos_;
@@ -127,8 +127,8 @@ private:
 
 class AttributeList : public HostObject<IAttributeList> {
 public:
-    tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
-        return offer<IAttributeList>(iid, obj) ? kResultOk : (*obj = nullptr, kNoInterface);
+    tresult PLUGIN_API queryInterface(const TUID want, void** obj) override {
+        return offer<IAttributeList>(want, obj) ? kResultOk : (*obj = nullptr, kNoInterface);
     }
     tresult PLUGIN_API setInt(AttrID id, int64 v) override { ints_[id] = v; return kResultOk; }
     tresult PLUGIN_API getInt(AttrID id, int64& v) override { return get(ints_, id, v); }
@@ -179,8 +179,8 @@ class Message : public HostObject<IMessage> {
 public:
     Message() : attrs_(new AttributeList) {}
     ~Message() override { attrs_->release(); }
-    tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
-        return offer<IMessage>(iid, obj) ? kResultOk : (*obj = nullptr, kNoInterface);
+    tresult PLUGIN_API queryInterface(const TUID want, void** obj) override {
+        return offer<IMessage>(want, obj) ? kResultOk : (*obj = nullptr, kNoInterface);
     }
     FIDString PLUGIN_API getMessageID() override { return id_.c_str(); }
     void PLUGIN_API setMessageID(FIDString id) override { id_ = id ? id : ""; }
@@ -193,19 +193,19 @@ private:
 
 class HostApp : public HostObject<IHostApplication> {
 public:
-    tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
-        return offer<IHostApplication>(iid, obj) ? kResultOk : (*obj = nullptr, kNoInterface);
+    tresult PLUGIN_API queryInterface(const TUID want, void** obj) override {
+        return offer<IHostApplication>(want, obj) ? kResultOk : (*obj = nullptr, kNoInterface);
     }
     tresult PLUGIN_API getName(String128 name) override {
         copy_tchars(name, "juce-hotload");
         return kResultOk;
     }
-    tresult PLUGIN_API createInstance(TUID cid, TUID iid, void** obj) override {
-        if (same(cid, IMessage::iid) && same(iid, IMessage::iid)) {
+    tresult PLUGIN_API createInstance(TUID cid, TUID want, void** obj) override {
+        if (same(cid, IMessage::iid) && same(want, IMessage::iid)) {
             *obj = static_cast<IMessage*>(new Message);
             return kResultOk;
         }
-        if (same(cid, IAttributeList::iid) && same(iid, IAttributeList::iid)) {
+        if (same(cid, IAttributeList::iid) && same(want, IAttributeList::iid)) {
             *obj = static_cast<IAttributeList*>(new AttributeList);
             return kResultOk;
         }
@@ -218,8 +218,8 @@ public:
 
 class EventList : public HostObject<IEventList> {
 public:
-    tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
-        return offer<IEventList>(iid, obj) ? kResultOk : (*obj = nullptr, kNoInterface);
+    tresult PLUGIN_API queryInterface(const TUID want, void** obj) override {
+        return offer<IEventList>(want, obj) ? kResultOk : (*obj = nullptr, kNoInterface);
     }
     int32 PLUGIN_API getEventCount() override { return static_cast<int32>(events_.size()); }
     tresult PLUGIN_API getEvent(int32 i, Event& e) override {
@@ -241,8 +241,8 @@ private:
 class ParamQueue : public HostObject<IParamValueQueue> {
 public:
     explicit ParamQueue(ParamID id) : id_(id) {}
-    tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
-        return offer<IParamValueQueue>(iid, obj) ? kResultOk : (*obj = nullptr, kNoInterface);
+    tresult PLUGIN_API queryInterface(const TUID want, void** obj) override {
+        return offer<IParamValueQueue>(want, obj) ? kResultOk : (*obj = nullptr, kNoInterface);
     }
     ParamID PLUGIN_API getParameterId() override { return id_; }
     int32 PLUGIN_API getPointCount() override { return static_cast<int32>(points_.size()); }
@@ -269,8 +269,8 @@ public:
     ~ParamChanges() override {
         for (auto* q : queues_) q->release();
     }
-    tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
-        return offer<IParameterChanges>(iid, obj) ? kResultOk : (*obj = nullptr, kNoInterface);
+    tresult PLUGIN_API queryInterface(const TUID want, void** obj) override {
+        return offer<IParameterChanges>(want, obj) ? kResultOk : (*obj = nullptr, kNoInterface);
     }
     int32 PLUGIN_API getParameterCount() override { return static_cast<int32>(used_); }
     IParamValueQueue* PLUGIN_API getParameterData(int32 i) override {
@@ -297,8 +297,8 @@ private:
 // Edits made in the plugin's window, waiting to reach the processor at the next block.
 class ComponentHandler : public HostObject<IComponentHandler> {
 public:
-    tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
-        return offer<IComponentHandler>(iid, obj) ? kResultOk : (*obj = nullptr, kNoInterface);
+    tresult PLUGIN_API queryInterface(const TUID want, void** obj) override {
+        return offer<IComponentHandler>(want, obj) ? kResultOk : (*obj = nullptr, kNoInterface);
     }
     tresult PLUGIN_API beginEdit(ParamID) override { return kResultOk; }
     tresult PLUGIN_API performEdit(ParamID id, ParamValue v) override {

@@ -177,7 +177,7 @@ public:
             e.header.size = sizeof e;
             e.header.time = n.frame;
             e.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
-            e.header.type = n.on ? CLAP_EVENT_NOTE_ON : CLAP_EVENT_NOTE_OFF;
+            e.header.type = static_cast<uint16_t>(n.on ? CLAP_EVENT_NOTE_ON : CLAP_EVENT_NOTE_OFF);
             e.note_id = -1;
             e.port_index = 0;
             e.channel = static_cast<int16_t>(n.channel);
