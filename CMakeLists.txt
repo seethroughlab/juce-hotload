@@ -43,6 +43,7 @@ if(WIN32)
     target_link_libraries(hotload_ipc PUBLIC avrt)
 endif()
 if(MSVC)
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS)   # getenv and friends are used as the standard defines them
     target_compile_options(hotload_ipc PRIVATE /W4 /utf-8)
 else()
     target_compile_options(hotload_ipc PRIVATE -Wall -Wextra)

@@ -28,6 +28,10 @@ struct ShmEvent {
 
 static_assert(std::atomic<std::uint32_t>::is_always_lock_free, "the counters must be lock-free between processes");
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)   // the counters are padded to their own cache lines on purpose
+#endif
 struct ShmBlock {
     std::uint32_t magic, version;
     std::uint32_t max_frames, inputs, outputs;   // set by the app; the helper checks them
@@ -50,6 +54,9 @@ struct ShmBlock {
     float in[kMaxChannels][kMaxFrames];
     float out[kMaxChannels][kMaxFrames];
 };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 class SharedAudio {
 public:
@@ -63,7 +70,8 @@ public:
     bool create(std::string* error);
     // The helper: opens the region the app named.
     bool open(const std::string& name, std::string* error);
-    // Removes the name (macOS): the mapping stays valid for both processes.
+    // Removes the name (macOS): the mapping stays valid for both processes. On Windows a name lasts while any
+    // process holds the mapping open, so this does nothing there.
     void forget_name();
 
     const std::string& name() const { return name_; }

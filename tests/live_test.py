@@ -44,6 +44,10 @@ check("slow plugin: late blocks, no hang", rc == 0 and r.get("late", 0) > 20, f"
 rc, r, err = play("--seconds", "5", env={"JHL_TEST_CRASH_AFTER": "50"})
 check("crash is reported", rc == 3 and r.get("crashed") is True and "stopped" in err, f"rc {rc}, {r}")
 
+# A plugin that stops answering altogether is reported as hung, and the app still quits on time.
+rc, r, err = play("--seconds", "5", env={"JHL_TEST_SLOW_MS": "10000"}, timeout=40)
+check("hang is reported", rc == 0 and r.get("hung") is True and "not answered" in err, f"rc {rc}, {r}")
+
 rc, _, err = play("--pattern", "nonsense")
 check("unknown pattern refused", rc == 64, f"rc {rc}")
 

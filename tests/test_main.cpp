@@ -325,8 +325,10 @@ void test_shared_audio() {
     helper.ring_app();
     CHECK(app.wait_app_side(0, 1'000'000'000));
     app.forget_name();
+#ifndef _WIN32
     SharedAudio late;
     CHECK(!late.open(app.name(), &err));   // the name is gone; the mappings stay
+#endif
     CHECK(helper.block()->in[1][7] == 0.5f);
 }
 

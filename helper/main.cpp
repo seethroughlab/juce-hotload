@@ -30,6 +30,8 @@
 #include <nlohmann/json.hpp>
 
 #ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
 #include <fcntl.h>
 #include <io.h>
 #else
@@ -292,6 +294,12 @@ bool ends_with(const std::string& s, const std::string& suf) {
 }   // namespace
 
 int main() {
+#ifdef _WIN32
+    // A crashing plugin must end this process at once: no abort message box, no Windows Error Reporting dialog
+    // holding the dead helper open.
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#endif
     isolate_stdout();
     std::unique_ptr<Plugin> plugin;
     Live live;

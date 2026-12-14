@@ -346,7 +346,9 @@ int cmd_play(const Options& o) {
 
     const auto start = std::chrono::steady_clock::now();
     double peak = 0, worst = 0, overall_peak = 0, overall_worst = 0;
-    bool crashed = false;
+    bool crashed = false, hung = false;
+    auto last_answer = std::chrono::steady_clock::now();
+    std::uint64_t last_blocks = 0;
     LiveStats s;
     while (!g_interrupted) {
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
@@ -360,6 +362,17 @@ int cmd_play(const Options& o) {
             crashed = true;
             std::cerr << "The plugin's process stopped (a crash?). Playing silence until it is rebuilt." << std::endl;
             break;
+        }
+        // A helper that is alive but has answered nothing in time for 3 s is stuck, or its plugin is far too slow.
+        if (s.blocks != last_blocks) {
+            last_blocks = s.blocks;
+            last_answer = std::chrono::steady_clock::now();
+            if (hung) std::cerr << "The plugin is answering again." << std::endl;
+            hung = false;
+        } else if (!hung && std::chrono::steady_clock::now() - last_answer > std::chrono::seconds(3)) {
+            hung = true;
+            std::cerr << "The plugin has not answered in time for 3 s: it is hung, or much too slow for "
+                      << lo.block << "-frame blocks. Playing silence." << std::endl;
         }
         const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         static double last_line = 0;
@@ -380,7 +393,7 @@ int cmd_play(const Options& o) {
     if (!crashed) helper.call({{"cmd", "detach"}}, 5000);
     helper.stop();
     if (o.as_json)
-        std::cout << json{{"blocks", s.blocks}, {"late", s.late}, {"crashed", crashed}, {"peak", overall_peak},
+        std::cout << json{{"blocks", s.blocks}, {"late", s.late}, {"crashed", crashed}, {"hung", hung}, {"peak", overall_peak},
                           {"slowest", overall_worst}}.dump() << std::endl;
     return crashed ? 3 : 0;
 }
