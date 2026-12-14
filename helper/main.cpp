@@ -8,8 +8,13 @@
 //    "notes":[{"at":0.0,"length":1.0,"key":60,"velocity":0.8}],"out":"/x/out.wav"}
 //   {"cmd":"save_state"}                 -> {"ok":true,"state":"<base64>"}
 //   {"cmd":"load_state","state":"<base64>"}
+//   {"cmd":"attach","shm":"/jhl.123.1","sample_rate":48000,"block":256}
+//       starts live processing: a real-time thread answers the app's blocks in shared memory (src/ipc.h)
+//   {"cmd":"detach"}
 //   {"cmd":"quit"}
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cctype>
@@ -19,17 +24,21 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 
 #ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
 #include <fcntl.h>
 #include <io.h>
 #else
 #include <unistd.h>
 #endif
 
+#include "ipc.h"
 #include "plugin.h"
 
 namespace {
@@ -186,6 +195,90 @@ void render(Plugin& plugin, const json& req) {
            {"rms", count ? std::sqrt(sum2 / double(count)) : 0.0}}, req);
 }
 
+// Live processing: the app sends a block, this thread processes it and answers, until detach or quit.
+struct Live {
+    SharedAudio audio;
+    std::thread thread;
+    std::atomic<bool> stop{false};
+    bool active = false;
+};
+
+bool parent_alive() {
+#ifdef _WIN32
+    return true;   // a dead app closes our stdin, and the main loop ends
+#else
+    return getppid() != 1;
+#endif
+}
+
+void live_loop(Plugin* plugin, Live* live, int sample_rate, int block) {
+    make_audio_thread(double(block) / sample_rate);
+    ShmBlock* b = live->audio.block();
+    const int nin = std::min<int>(plugin->info().inputs, kMaxChannels);
+    const int nout = std::min<int>(plugin->info().outputs, kMaxChannels);
+    const float* in[kMaxChannels];
+    float* out[kMaxChannels];
+    for (int c = 0; c < kMaxChannels; ++c) {
+        in[c] = b->in[c];
+        out[c] = b->out[c];
+    }
+    std::vector<NoteEvent> notes;
+    notes.reserve(kMaxEvents);
+    Transport t;
+    std::uint32_t seen = b->request.load(std::memory_order_acquire);
+    while (!live->stop.load() && b->quit.load(std::memory_order_acquire) == 0) {
+        if (!live->audio.wait_helper_side(seen, 100'000'000)) {
+            if (!parent_alive()) break;
+            continue;
+        }
+        seen = b->request.load(std::memory_order_acquire);
+        if (b->quit.load(std::memory_order_acquire) != 0) break;
+        const int frames = std::clamp<int>(static_cast<int>(b->frames), 0, block);
+        notes.clear();
+        const std::uint32_t ne = std::min<std::uint32_t>(b->num_events, kMaxEvents);
+        for (std::uint32_t i = 0; i < ne; ++i) {
+            const ShmEvent& e = b->events[i];
+            notes.push_back({std::min<std::uint32_t>(e.frame, static_cast<std::uint32_t>(std::max(0, frames - 1))),
+                             e.on != 0, e.key, e.channel, e.velocity});
+        }
+        t.playing = b->playing != 0;
+        t.tempo = b->tempo;
+        t.beats = b->beats;
+        t.sample_pos = b->sample_pos;
+        for (int c = 0; c < nout; ++c) std::fill(out[c], out[c] + frames, 0.0f);
+        const auto t0 = std::chrono::steady_clock::now();
+        if (frames > 0) plugin->process(nin ? in : nullptr, out, frames, notes, t);
+        b->process_ns = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+        b->done.store(seen, std::memory_order_release);
+        live->audio.ring_app();
+    }
+}
+
+void detach(Plugin& plugin, Live& live) {
+    if (!live.active) return;
+    live.stop = true;
+    if (live.thread.joinable()) live.thread.join();
+    plugin.deactivate();
+    live.active = false;
+    live.stop = false;
+}
+
+void attach(Plugin& plugin, Live& live, const json& req) {
+    if (live.active) return fail("already attached", req);
+    std::string error;
+    if (!live.audio.open(req.value("shm", ""), &error)) return fail(error, req);
+    const int sr = req.value("sample_rate", 48000);
+    const int block = std::clamp(req.value("block", 256), 16, kMaxFrames);
+    const auto& info = plugin.info();
+    if (info.inputs > kMaxChannels || info.outputs > kMaxChannels)
+        return fail("the plugin has more than " + std::to_string(kMaxChannels) + " channels on a bus", req);
+    if (!plugin.activate(sr, block, false, &error)) return fail(error, req);
+    live.active = true;
+    live.thread = std::thread(live_loop, &plugin, &live, sr, block);
+    reply({{"ok", true}}, req);
+}
+
 json info_json(const PluginInfo& i) {
     return {{"format", i.format}, {"name", i.name},     {"vendor", i.vendor},   {"version", i.version},
             {"id", i.id},         {"instrument", i.instrument}, {"inputs", i.inputs}, {"outputs", i.outputs},
@@ -201,8 +294,15 @@ bool ends_with(const std::string& s, const std::string& suf) {
 }   // namespace
 
 int main() {
+#ifdef _WIN32
+    // A crashing plugin must end this process at once: no abort message box, no Windows Error Reporting dialog
+    // holding the dead helper open.
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#endif
     isolate_stdout();
     std::unique_ptr<Plugin> plugin;
+    Live live;
     std::string line;
     reply({{"ok", true}, {"ready", true}}, json::object());
     while (std::getline(std::cin, line)) {
@@ -215,6 +315,7 @@ int main() {
         }
         const std::string cmd = req.value("cmd", "");
         if (cmd == "quit") {
+            if (plugin) detach(*plugin, live);
             reply({{"ok", true}}, req);
             break;
         }
@@ -235,7 +336,13 @@ int main() {
             continue;
         }
         if (!plugin) { fail("no plugin loaded", req); continue; }
-        if (cmd == "render") {
+        if (cmd == "attach") {
+            attach(*plugin, live, req);
+        } else if (cmd == "detach") {
+            detach(*plugin, live);
+            reply({{"ok", true}}, req);
+        } else if (cmd == "render") {
+            if (live.active) { fail("detach before rendering", req); continue; }
             render(*plugin, req);
         } else if (cmd == "save_state") {
             std::vector<std::uint8_t> state;
@@ -251,6 +358,7 @@ int main() {
         }
     }
     // Exit without unloading the plugin's code: destructors run for the plugin object, then the process ends.
+    if (plugin) detach(*plugin, live);
     plugin.reset();
     std::fflush(g_proto);
     return 0;

@@ -1,10 +1,15 @@
-// juce-hotload: target discovery and build watching (milestone 1).
+// juce-hotload: target discovery, build watching, and playing a plugin live.
 //
 //   juce-hotload targets [project-or-build-dir] [--json] [--no-configure]
 //   juce-hotload watch   [project-or-build-dir] [--json] [--no-configure] [--config NAME]
 //                           [--interval MS] [--settle MS]
+//   juce-hotload play    <plugin.vst3|plugin.clap> [--pattern NAME] [--input SOURCE] [--tempo BPM]
+//                           [--block FRAMES] [--rate HZ] [--seconds N] [--null-device] [--json]
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -15,7 +20,12 @@
 
 #include <nlohmann/json.hpp>
 
+#include "copies.h"
 #include "discovery.h"
+#include "helper_process.h"
+#include "ipc.h"
+#include "live.h"
+#include "pattern.h"
 #include "watch.h"
 
 namespace {
@@ -31,19 +41,32 @@ struct Options {
     std::string config;   // empty: every configuration
     int interval_ms = 250;
     int settle_ms = 750;
+    // play
+    std::string pattern;   // empty: "chord" for an instrument, "none" for an effect
+    std::string input;     // empty: "pulse" for an effect, "silence" for an instrument
+    double tempo = 120;
+    int block = 256;
+    int rate = 48000;
+    double seconds = 0;    // 0: until Ctrl-C
+    bool null_device = false;
 };
 
 void usage() {
     std::cerr << "usage:\n"
                  "  juce-hotload targets [project-or-build-dir] [--json] [--no-configure]\n"
                  "  juce-hotload watch   [project-or-build-dir] [--json] [--no-configure] [--config NAME]\n"
-                 "                          [--interval MS] [--settle MS]\n";
+                 "                          [--interval MS] [--settle MS]\n"
+                 "  juce-hotload play    <plugin.vst3|plugin.clap> [--pattern NAME] [--input SOURCE]\n"
+                 "                          [--tempo BPM] [--block FRAMES] [--rate HZ] [--seconds N]\n"
+                 "                          [--null-device] [--json]\n"
+                 "    patterns: " << pattern_names() << "\n"
+                 "    inputs (for effects): silence, sine, noise, pulse\n";
 }
 
 bool parse(int argc, char** argv, Options* o) {
     if (argc < 2) return false;
     o->command = argv[1];
-    if (o->command != "targets" && o->command != "watch") return false;
+    if (o->command != "targets" && o->command != "watch" && o->command != "play") return false;
     bool have_dir = false;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -58,6 +81,13 @@ bool parse(int argc, char** argv, Options* o) {
         else if (a == "--config") { if (!next(&o->config)) return false; }
         else if (a == "--interval") { if (!next(&v)) return false; o->interval_ms = std::max(50, std::atoi(v.c_str())); }
         else if (a == "--settle") { if (!next(&v)) return false; o->settle_ms = std::max(100, std::atoi(v.c_str())); }
+        else if (a == "--pattern") { if (!next(&o->pattern)) return false; }
+        else if (a == "--input") { if (!next(&o->input)) return false; }
+        else if (a == "--tempo") { if (!next(&v)) return false; o->tempo = std::clamp(std::atof(v.c_str()), 20.0, 400.0); }
+        else if (a == "--block") { if (!next(&v)) return false; o->block = std::clamp(std::atoi(v.c_str()), 16, kMaxFrames); }
+        else if (a == "--rate") { if (!next(&v)) return false; o->rate = std::clamp(std::atoi(v.c_str()), 8000, 384000); }
+        else if (a == "--seconds") { if (!next(&v)) return false; o->seconds = std::max(0.0, std::atof(v.c_str())); }
+        else if (a == "--null-device") o->null_device = true;
         else if (!a.empty() && a[0] == '-') return false;
         else if (!have_dir) { o->dir = from_utf8(a); have_dir = true; }
         else return false;
@@ -229,6 +259,145 @@ int cmd_watch(const Options& o) {
     }
 }
 
+std::atomic<bool> g_interrupted{false};
+
+void on_interrupt(int) { g_interrupted = true; }
+
+double db(double v) { return v > 1e-9 ? 20.0 * std::log10(v) : -180.0; }
+
+// Plays one plugin build live: a helper loads a copy of it, and the sound card plays it through shared memory.
+int cmd_play(const Options& o) {
+    const fs::path bundle = o.dir;
+    if (!fs::exists(bundle)) {
+        std::cerr << "No plugin at " << utf8(bundle) << "\n";
+        return 1;
+    }
+    BuildCopies copies;
+    std::string err;
+    const auto copy = copies.copy(bundle, &err);
+    if (copy.empty()) {
+        std::cerr << "Cannot copy the build: " << err << "\n";
+        return 1;
+    }
+
+    HelperProcess helper;
+    if (!helper.start(helper_path(), &err)) {
+        std::cerr << err << " (" << utf8(helper_path()) << ")\n";
+        return 1;
+    }
+    auto loaded = helper.call({{"cmd", "load"}, {"path", utf8(copy)}}, 60000);
+    if (!loaded || !loaded->value("ok", false)) {
+        std::cerr << "The plugin did not load: "
+                  << (loaded ? loaded->value("error", std::string("unknown error")) : std::string("the helper stopped"))
+                  << "\n";
+        return 1;
+    }
+    const json info = (*loaded)["info"];
+    const bool instrument = info.value("instrument", false);
+
+    LiveOptions lo;
+    lo.null_device = o.null_device;
+    lo.sample_rate = o.rate;
+    lo.block = o.block;
+    lo.tempo = o.tempo;
+    lo.inputs = info.value("inputs", 0);
+    lo.outputs = info.value("outputs", 2);
+    const std::string pattern = !o.pattern.empty() ? o.pattern : instrument ? "chord" : "none";
+    if (!make_pattern(pattern, &lo.pattern)) {
+        std::cerr << "No pattern called " << pattern << ". Patterns: " << pattern_names() << "\n";
+        return 64;
+    }
+    const std::string input = !o.input.empty() ? o.input : instrument ? "silence" : "pulse";
+    if (!parse_source(input, &lo.source)) {
+        std::cerr << "No input called " << input << ". Inputs: silence, sine, noise, pulse\n";
+        return 64;
+    }
+
+    SharedAudio audio;
+    if (!audio.create(&err)) {
+        std::cerr << err << "\n";
+        return 1;
+    }
+    audio.block()->inputs = static_cast<std::uint32_t>(lo.inputs);
+    audio.block()->outputs = static_cast<std::uint32_t>(lo.outputs);
+    auto attached = helper.call({{"cmd", "attach"}, {"shm", audio.name()}, {"sample_rate", lo.sample_rate},
+                                 {"block", lo.block}}, 30000);
+    if (!attached || !attached->value("ok", false)) {
+        std::cerr << "The plugin could not start: "
+                  << (attached ? attached->value("error", std::string("unknown error")) : std::string("the helper stopped"))
+                  << "\n";
+        return 1;
+    }
+    audio.forget_name();
+
+    LiveHost host;
+    if (!host.start(lo, &audio, &err)) {
+        std::cerr << err << "\n";
+        return 1;
+    }
+    std::signal(SIGINT, on_interrupt);
+    if (!o.as_json)
+        std::cout << "Playing " << info.value("name", std::string("the plugin")) << " ("
+                  << info.value("format", std::string()) << (instrument ? ", instrument" : ", effect") << ") on "
+                  << (o.null_device ? std::string("no device") : host.device_name()) << " at " << host.sample_rate()
+                  << " Hz, " << lo.block << "-frame blocks, " << o.tempo << " BPM, "
+                  << (instrument ? "pattern " + pattern : "input " + input)
+                  << (o.seconds > 0 ? "" : ". Ctrl-C to stop") << "." << std::endl;
+
+    const auto start = std::chrono::steady_clock::now();
+    double peak = 0, worst = 0, overall_peak = 0, overall_worst = 0;
+    bool crashed = false, hung = false;
+    auto last_answer = std::chrono::steady_clock::now();
+    std::uint64_t last_blocks = 0;
+    LiveStats s;
+    while (!g_interrupted) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        const LiveStats now = host.take_stats();
+        peak = std::max(peak, now.peak);
+        worst = std::max(worst, now.worst_load);
+        overall_peak = std::max(overall_peak, now.peak);
+        overall_worst = std::max(overall_worst, now.worst_load);
+        s = now;
+        if (!helper.running()) {
+            crashed = true;
+            std::cerr << "The plugin's process stopped (a crash?). Playing silence until it is rebuilt." << std::endl;
+            break;
+        }
+        // A helper that is alive but has answered nothing in time for 3 s is stuck, or its plugin is far too slow.
+        if (s.blocks != last_blocks) {
+            last_blocks = s.blocks;
+            last_answer = std::chrono::steady_clock::now();
+            if (hung) std::cerr << "The plugin is answering again." << std::endl;
+            hung = false;
+        } else if (!hung && std::chrono::steady_clock::now() - last_answer > std::chrono::seconds(3)) {
+            hung = true;
+            std::cerr << "The plugin has not answered in time for 3 s: it is hung, or much too slow for "
+                      << lo.block << "-frame blocks. Playing silence." << std::endl;
+        }
+        const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        static double last_line = 0;
+        if (!o.as_json && t - last_line >= 1.0) {
+            last_line = t;
+            char line[160];
+            std::snprintf(line, sizeof line, "  %5.1f s  blocks %llu  late %llu  slowest %3.0f%% of a block  peak %6.1f dB",
+                          t, static_cast<unsigned long long>(s.blocks), static_cast<unsigned long long>(s.late),
+                          worst * 100.0, db(peak));
+            std::cout << line << std::endl;
+            peak = worst = 0;
+        }
+        if (o.seconds > 0 && t >= o.seconds) break;
+    }
+    host.stop();
+    audio.block()->quit.store(1);
+    audio.ring_helper();
+    if (!crashed) helper.call({{"cmd", "detach"}}, 5000);
+    helper.stop();
+    if (o.as_json)
+        std::cout << json{{"blocks", s.blocks}, {"late", s.late}, {"crashed", crashed}, {"hung", hung}, {"peak", overall_peak},
+                          {"slowest", overall_worst}}.dump() << std::endl;
+    return crashed ? 3 : 0;
+}
+
 }   // namespace
 
 int main(int argc, char** argv) {
@@ -237,5 +406,6 @@ int main(int argc, char** argv) {
         usage();
         return 64;
     }
+    if (o.command == "play") return cmd_play(o);
     return o.command == "targets" ? cmd_targets(o) : cmd_watch(o);
 }

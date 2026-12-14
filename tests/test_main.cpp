@@ -1,6 +1,8 @@
 // Tests for target discovery and build watching. Each test builds the files it reads in a temporary folder:
 // CMake File API replies shaped like a Ninja build on macOS and a Visual Studio build on Windows.
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -10,6 +12,8 @@
 
 #include "copies.h"
 #include "discovery.h"
+#include "ipc.h"
+#include "pattern.h"
 #include "watch.h"
 
 namespace {
@@ -253,7 +257,84 @@ void test_build_copies() {
 
 }   // namespace
 
+// The pattern scheduler: every note-on and note-off once per loop, in frame order, across block boundaries.
+void test_pattern_schedule() {
+    Pattern p;
+    CHECK(make_pattern("arp", &p));
+    CHECK(!make_pattern("nonsense", &p));
+    CHECK(make_pattern("chord", &p));
+    const double sr = 48000, tempo = 120;   // 24000 frames per beat
+    ScheduledEvent ev[kMaxEvents];
+    int ons = 0, offs = 0;
+    std::int64_t pos = 0;
+    const int block = 333;   // not a divisor of anything, to cross boundaries everywhere
+    const double loop_frames = p.loop_beats * 24000;
+    bool ordered = true, first_at_zero = false;
+    for (double done = 0; done < loop_frames; done += block) {
+        const int frames = static_cast<int>(std::min<double>(block, loop_frames - done));   // stop at the loop's end
+        const int n = schedule(p, pos, frames, sr, tempo, ev, kMaxEvents);
+        for (int i = 0; i < n; ++i) {
+            if (ev[i].on) ++ons; else ++offs;
+            if (i > 0 && ev[i].frame < ev[i - 1].frame) ordered = false;
+            if (done == 0 && ev[i].on && ev[i].frame == 0) first_at_zero = true;
+            CHECK(ev[i].frame >= 0 && ev[i].frame < frames);
+        }
+        pos += frames;
+    }
+    CHECK(ons == 12);    // four chords of three notes
+    CHECK(offs == 12);
+    CHECK(ordered);
+    CHECK(first_at_zero);
+
+    // A loop played over and over in odd-sized blocks at an awkward tempo: one note-on per note per loop.
+    {
+        Pattern arp;
+        CHECK(make_pattern("arp", &arp));
+        const double tempo2 = 97.3;   // not a whole number of frames per beat
+        const auto total = static_cast<std::int64_t>(std::llround(50 * arp.loop_beats * sr * 60 / tempo2));
+        int count = 0;
+        for (std::int64_t at = 0; at < total;) {
+            const int n = static_cast<int>(std::min<std::int64_t>(257, total - at));
+            const int m = schedule(arp, at, n, sr, tempo2, ev, kMaxEvents);
+            for (int i = 0; i < m; ++i) count += ev[i].on ? 1 : 0;
+            at += n;
+        }
+        CHECK(count == 16 * 50);
+    }
+
+    Pattern none;
+    CHECK(make_pattern("none", &none));
+    CHECK(schedule(none, 0, 512, sr, tempo, ev, kMaxEvents) == 0);
+}
+
+// Shared memory between two mappings of the same name, and the doorbell's deadline.
+void test_shared_audio() {
+    SharedAudio app, helper;
+    std::string err;
+    CHECK(app.create(&err));
+    CHECK(helper.open(app.name(), &err));
+    app.block()->in[1][7] = 0.5f;
+    CHECK(helper.block()->in[1][7] == 0.5f);
+    // Nobody answers: the wait gives up close to its deadline.
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(!app.wait_app_side(0, 5'000'000));
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(ms >= 4 && ms < 200);
+    // An answer from the other side ends the wait.
+    helper.block()->done.store(1);
+    helper.ring_app();
+    CHECK(app.wait_app_side(0, 1'000'000'000));
+    app.forget_name();
+#ifndef _WIN32
+    SharedAudio late;
+    CHECK(!late.open(app.name(), &err));   // the name is gone; the mappings stay
+#endif
+    CHECK(helper.block()->in[1][7] == 0.5f);
+}
+
 int main() {
+    test_pattern_schedule();
+    test_shared_audio();
     test_build_copies();
     test_mac_ninja();
     test_windows_visual_studio();
