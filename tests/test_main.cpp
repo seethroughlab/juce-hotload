@@ -304,6 +304,20 @@ void test_pattern_schedule() {
 
     Pattern none;
     CHECK(make_pattern("none", &none));
+
+    // Drums: a two-bar groove on General MIDI notes, the kick on the downbeat; "kit" walks every GM drum note.
+    Pattern drums, kit;
+    CHECK(make_pattern("drums", &drums));
+    CHECK(drums.loop_beats == 8);
+    bool kick_on_one = false, all_gm = true;
+    for (const auto& n : drums.notes) {
+        kick_on_one = kick_on_one || (n.key == 36 && n.beat == 0.0);
+        all_gm = all_gm && n.key >= 35 && n.key <= 59;
+    }
+    CHECK(kick_on_one);
+    CHECK(all_gm);
+    CHECK(make_pattern("kit", &kit));
+    CHECK(kit.notes.size() == 25 && kit.loop_beats == 25);
     CHECK(schedule(none, 0, 512, sr, tempo, ev, kMaxEvents) == 0);
 }
 
