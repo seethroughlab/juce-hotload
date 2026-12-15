@@ -1,5 +1,13 @@
 // A tiny CLAP instrument for the tests: one sine voice per key, stereo out, and a saved "gain" so state round
 // trips can be checked. Not a real plugin; just enough for a host to load, play and restore.
+// The reload tests build this twice: version 2 starts at another gain, so a test can hear whether the state of
+// version 1 was carried over.
+#ifndef TEST_SINE_VERSION
+#define TEST_SINE_VERSION "1.0.0"
+#endif
+#ifndef TEST_SINE_GAIN
+#define TEST_SINE_GAIN 0.5f
+#endif
 #include <clap/clap.h>
 
 #include <chrono>
@@ -17,7 +25,7 @@ struct Sine {
     clap_plugin plugin{};
     const clap_host* host = nullptr;
     double sample_rate = 48000;
-    float gain = 0.5f;
+    float gain = TEST_SINE_GAIN;
     Voice voices[16];
 };
 
@@ -25,7 +33,7 @@ Sine* self(const clap_plugin* p) { return static_cast<Sine*>(p->plugin_data); }
 
 const char* features[] = { CLAP_PLUGIN_FEATURE_INSTRUMENT, CLAP_PLUGIN_FEATURE_SYNTHESIZER, nullptr };
 const clap_plugin_descriptor descriptor = {
-    CLAP_VERSION, "org.juce-hotload.test.sine", "Test Sine", "juce-hotload tests", "", "", "", "1.0.0",
+    CLAP_VERSION, "org.juce-hotload.test.sine", "Test Sine", "juce-hotload tests", "", "", "", TEST_SINE_VERSION,
     "A sine voice per key", features,
 };
 

@@ -18,6 +18,16 @@ bool parse_source(const std::string& s, Source* out) {
     return true;
 }
 
+const char* source_name(Source s) {
+    switch (s) {
+        case Source::Silence: return "silence";
+        case Source::Sine: return "sine";
+        case Source::Noise: return "noise";
+        case Source::Pulse: return "pulse";
+    }
+    return "silence";
+}
+
 namespace {
 
 // Floats kept as bits so the audio thread can publish a running maximum without locks.
@@ -40,52 +50,147 @@ double take_double(std::atomic<std::uint64_t>& a) {
     return v;
 }
 
+// One helper as the audio thread sees it.
+struct Slot {
+    LiveTarget t;
+    std::uint32_t sent = 0;          // the last request number written
+    ShmEvent pending[kMaxEvents];    // events not yet delivered (skipped blocks, notes replayed on a swap)
+    int num_pending = 0;
+    bool waiting = false;            // a request this callback is waiting on
+
+    bool active() const { return t.audio != nullptr; }
+    void reset(LiveTarget target) {
+        t = target;
+        sent = target.audio ? target.audio->block()->request.load() : 0;
+        num_pending = 0;
+        waiting = false;
+    }
+    void add_pending(const ShmEvent& e) {
+        if (num_pending < kMaxEvents) pending[num_pending++] = e;
+    }
+};
+
 }   // namespace
 
 struct LiveHost::Impl {
     LiveOptions o;
-    SharedAudio* audio = nullptr;
     ma_context context{};
     ma_device device{};
     bool context_ok = false, device_ok = false;
     double sr = 48000;
 
     // Audio thread state.
+    Slot cur, next;
     std::int64_t sample_pos = 0;
-    std::uint32_t sent = 0;          // the last request number written
     std::uint32_t noise = 12345;
     ScheduledEvent scratch[kMaxEvents];
-    ShmEvent pending[kMaxEvents];    // events of skipped blocks, delivered with the next block
-    int num_pending = 0;
+    float held_velocity[128] = {};   // > 0 while the pattern holds that key
+    int fade_total = 0, fade_done = 0;
     bool timing_set = false;
+    std::uint64_t cur_blocks = 0;
 
-    std::atomic<std::uint64_t> blocks{0}, late{0}, worst_load{0}, peak{0};
+    // Main thread to audio thread: a swap request. Audio thread to main thread: the retired helper.
+    std::atomic<bool> swap_requested{false};
+    LiveTarget swap_target;
+    std::atomic<bool> retired_ready{false};
+    LiveTarget retired;
+    std::atomic<bool> in_swap{false};
+
+    std::atomic<std::uint64_t> blocks{0}, late{0}, swaps{0}, worst_load{0}, peak{0}, current_blocks{0};
 
     static void callback(ma_device* d, void* out, const void*, ma_uint32 frames) {
         static_cast<Impl*>(d->pUserData)->process(static_cast<float*>(out), static_cast<int>(frames));
     }
 
-    void fill_input(ShmBlock* b, int frames) {
+    float input_sample(std::int64_t pos) {
         const double frames_per_beat = sr * 60.0 / o.tempo;
-        for (int i = 0; i < frames; ++i) {
-            const std::int64_t pos = sample_pos + i;
-            float v = 0;
-            switch (o.source) {
-                case Source::Silence: break;
-                case Source::Sine: v = 0.25f * static_cast<float>(std::sin(2.0 * 3.141592653589793 * 220.0 * double(pos) / sr)); break;
-                case Source::Noise:
-                    noise = noise * 1664525u + 1013904223u;
-                    v = 0.2f * (static_cast<float>(noise >> 8) / 8388608.0f - 1.0f);
-                    break;
-                case Source::Pulse: {
-                    // A short click on every beat.
-                    const double into = std::fmod(double(pos), frames_per_beat);
-                    v = into < 32 ? 0.8f * static_cast<float>(1.0 - into / 32.0) : 0.0f;
-                    break;
-                }
+        switch (o.source) {
+            case Source::Silence: return 0.0f;
+            case Source::Sine: return 0.25f * static_cast<float>(std::sin(2.0 * 3.141592653589793 * 220.0 * double(pos) / sr));
+            case Source::Noise:
+                noise = noise * 1664525u + 1013904223u;
+                return 0.2f * (static_cast<float>(noise >> 8) / 8388608.0f - 1.0f);
+            case Source::Pulse: {
+                // A short click on every beat.
+                const double into = std::fmod(double(pos), frames_per_beat);
+                return into < 32 ? 0.8f * static_cast<float>(1.0 - into / 32.0) : 0.0f;
             }
-            for (int c = 0; c < o.inputs; ++c) b->in[c][i] = v;
         }
+        return 0.0f;
+    }
+
+    // Writes this block to a slot and rings its helper. Returns false (keeping the events) when the helper is still
+    // busy with an earlier block that missed its deadline.
+    bool send(Slot& s, const ScheduledEvent* ev, int ne, int n, double beat0, const float* input) {
+        ShmBlock* b = s.t.audio->block();
+        if (b->done.load(std::memory_order_acquire) != s.sent) {
+            for (int i = 0; i < ne; ++i)
+                s.add_pending({0, std::uint8_t(ev[i].on), std::uint8_t(ev[i].key), 0, 0, ev[i].velocity});
+            return false;
+        }
+        int count = 0;
+        for (int i = 0; i < s.num_pending; ++i) b->events[count++] = s.pending[i];
+        s.num_pending = 0;
+        for (int i = 0; i < ne && count < kMaxEvents; ++i)
+            b->events[count++] = {std::uint32_t(ev[i].frame), std::uint8_t(ev[i].on), std::uint8_t(ev[i].key), 0, 0,
+                                  ev[i].velocity};
+        b->num_events = static_cast<std::uint32_t>(count);
+        b->frames = static_cast<std::uint32_t>(n);
+        b->playing = 1;
+        b->tempo = o.tempo;
+        b->beats = beat0;
+        b->sample_pos = sample_pos;
+        b->inputs = static_cast<std::uint32_t>(s.t.inputs);
+        b->outputs = static_cast<std::uint32_t>(s.t.outputs);
+        for (int c = 0; c < s.t.inputs && c < kMaxChannels; ++c) std::memcpy(b->in[c], input, sizeof(float) * size_t(n));
+        s.sent = s.sent + 1;
+        b->request.store(s.sent, std::memory_order_release);
+        s.t.audio->ring_helper();
+        s.waiting = true;
+        return true;
+    }
+
+    // Waits for a slot's answer until `until`. Returns true with the output ready to read.
+    bool receive(Slot& s, std::chrono::steady_clock::time_point until, int n) {
+        if (!s.waiting) return false;
+        s.waiting = false;
+        ShmBlock* b = s.t.audio->block();
+        const auto now = std::chrono::steady_clock::now();
+        const auto left = until > now ? until - now : std::chrono::nanoseconds(1000);
+        const std::uint32_t seen = s.sent - 1;
+        if (b->done.load(std::memory_order_acquire) != s.sent &&
+            !(s.t.audio->wait_app_side(seen, static_cast<std::uint64_t>(
+                  std::chrono::duration_cast<std::chrono::nanoseconds>(left).count())) &&
+              b->done.load(std::memory_order_acquire) == s.sent))
+            return false;
+        store_max(worst_load, double(b->process_ns) * 1e-9 / (double(n) / sr));
+        return true;
+    }
+
+    static void read_stereo(const Slot& s, int i, float* l, float* r) {
+        const ShmBlock* b = s.t.audio->block();
+        const int outs = s.t.outputs;
+        *l = outs > 0 ? b->out[0][i] : 0.0f;
+        *r = outs > 1 ? b->out[1][i] : *l;
+    }
+
+    void begin_swap() {
+        next.reset(swap_target);
+        // The new build plays the notes being held now, so a held chord carries on through the swap.
+        for (int k = 0; k < 128; ++k)
+            if (held_velocity[k] > 0) next.add_pending({0, 1, std::uint8_t(k), 0, 0, held_velocity[k]});
+        fade_total = std::max(1, static_cast<int>(o.crossfade * sr));
+        fade_done = 0;
+    }
+
+    void end_swap() {
+        retired = cur.t;
+        cur = next;
+        next.reset({});
+        cur_blocks = 0;
+        swaps.fetch_add(1, std::memory_order_relaxed);
+        retired_ready.store(true, std::memory_order_release);
+        in_swap.store(false, std::memory_order_release);
     }
 
     void process(float* out, int frames) {
@@ -94,59 +199,61 @@ struct LiveHost::Impl {
             timing_set = true;
         }
         std::fill(out, out + frames * 2, 0.0f);
-        ShmBlock* b = audio->block();
+        if (!next.active() && swap_requested.load(std::memory_order_acquire) && !retired_ready.load()) {
+            swap_requested.store(false, std::memory_order_relaxed);
+            begin_swap();
+        }
         const auto start = std::chrono::steady_clock::now();
-        const auto budget = std::chrono::nanoseconds(static_cast<std::int64_t>(o.deadline * 1e9 * frames / sr));
+        const auto until = start + std::chrono::nanoseconds(static_cast<std::int64_t>(o.deadline * 1e9 * frames / sr));
         const double frames_per_beat = sr * 60.0 / o.tempo;
         double out_peak = 0;
+        float input[kMaxFrames];
 
         for (int at = 0; at < frames;) {
             const int n = std::min(o.block, frames - at);
             const double beat0 = double(sample_pos) / frames_per_beat;
             const int ne = schedule(o.pattern, sample_pos, n, sr, o.tempo, scratch, kMaxEvents);
+            for (int i = 0; i < ne; ++i) held_velocity[scratch[i].key & 127] = scratch[i].on ? scratch[i].velocity : 0.0f;
+            for (int i = 0; i < n; ++i) input[i] = input_sample(sample_pos + i);
 
-            if (b->done.load(std::memory_order_acquire) != sent) {
-                // Still busy with a block that missed its deadline: skip this one, keep its notes for the next.
-                for (int i = 0; i < ne && num_pending < kMaxEvents; ++i)
-                    pending[num_pending++] = {0, std::uint8_t(scratch[i].on), std::uint8_t(scratch[i].key), 0, 0,
-                                              scratch[i].velocity};
+            const bool sent_cur = cur.active() && send(cur, scratch, ne, n, beat0, input);
+            const bool sent_next = next.active() && send(next, scratch, ne, n, beat0, input);
+            const bool got_cur = sent_cur && receive(cur, until, n);
+            const bool got_next = sent_next && receive(next, until, n);
+            // The block counts as late when the helper that is heard did not answer.
+            const bool heard = next.active() ? (got_cur || got_next) : got_cur;
+            if (heard) {
+                blocks.fetch_add(1, std::memory_order_relaxed);
+                if (got_cur && !next.active()) current_blocks.store(++cur_blocks, std::memory_order_relaxed);
+            } else if (cur.active() || next.active()) {
                 late.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                int count = 0;
-                for (int i = 0; i < num_pending; ++i) b->events[count++] = pending[i];
-                num_pending = 0;
-                for (int i = 0; i < ne && count < kMaxEvents; ++i)
-                    b->events[count++] = {std::uint32_t(scratch[i].frame), std::uint8_t(scratch[i].on),
-                                          std::uint8_t(scratch[i].key), 0, 0, scratch[i].velocity};
-                b->num_events = static_cast<std::uint32_t>(count);
-                b->frames = static_cast<std::uint32_t>(n);
-                b->playing = 1;
-                b->tempo = o.tempo;
-                b->beats = beat0;
-                b->sample_pos = sample_pos;
-                fill_input(b, n);
-                const std::uint32_t seen = sent;
-                sent = sent + 1;
-                b->request.store(sent, std::memory_order_release);
-                audio->ring_helper();
+            }
 
-                const auto elapsed = std::chrono::steady_clock::now() - start;
-                const auto left = budget > elapsed ? budget - elapsed : std::chrono::nanoseconds(1000);
-                if (audio->wait_app_side(seen, static_cast<std::uint64_t>(left.count())) &&
-                    b->done.load(std::memory_order_acquire) == sent) {
-                    const int outs = static_cast<int>(b->outputs);
-                    for (int i = 0; i < n; ++i) {
-                        const float l = outs > 0 ? b->out[0][i] : 0.0f;
-                        const float r = outs > 1 ? b->out[1][i] : l;
-                        out[(at + i) * 2] = l;
-                        out[(at + i) * 2 + 1] = r;
-                        out_peak = std::max(out_peak, double(std::max(std::fabs(l), std::fabs(r))));
-                    }
-                    blocks.fetch_add(1, std::memory_order_relaxed);
-                    store_max(worst_load, double(b->process_ns) * 1e-9 / (double(n) / sr));
-                } else {
-                    late.fetch_add(1, std::memory_order_relaxed);
+            for (int i = 0; i < n; ++i) {
+                float l = 0, r = 0;
+                if (next.active()) {
+                    // Equal-power crossfade; a side that did not answer is silent.
+                    const double x = std::min(1.0, double(fade_done + i) / fade_total);
+                    const float go = static_cast<float>(std::cos(x * 1.5707963267948966));
+                    const float gn = static_cast<float>(std::sin(x * 1.5707963267948966));
+                    float ol = 0, orr = 0, nl = 0, nr = 0;
+                    if (got_cur) read_stereo(cur, i, &ol, &orr);
+                    if (got_next) read_stereo(next, i, &nl, &nr);
+                    l = go * ol + gn * nl;
+                    r = go * orr + gn * nr;
+                } else if (got_cur) {
+                    read_stereo(cur, i, &l, &r);
                 }
+                out[(at + i) * 2] = l;
+                out[(at + i) * 2 + 1] = r;
+                out_peak = std::max(out_peak, double(std::max(std::fabs(l), std::fabs(r))));
+            }
+            if (next.active()) {
+                // A dead or silent old helper is no reason to keep fading.
+                if (!cur.active()) fade_done = fade_total;
+                fade_done += n;
+                if (fade_done >= fade_total && got_next) end_swap();
+                else if (fade_done >= fade_total * 4) end_swap();   // the new build is slow to answer: swap anyway
             }
             sample_pos += n;
             at += n;
@@ -158,13 +265,13 @@ struct LiveHost::Impl {
 LiveHost::LiveHost() : impl_(std::make_unique<Impl>()) {}
 LiveHost::~LiveHost() { stop(); }
 
-bool LiveHost::start(const LiveOptions& o, SharedAudio* audio, std::string* error) {
+bool LiveHost::start(const LiveOptions& o, LiveTarget first, std::string* error) {
     stop();
     auto& m = *impl_;
     m.o = o;
     m.o.block = std::clamp(o.block, 16, kMaxFrames);
-    m.audio = audio;
-    m.sent = audio->block()->request.load();
+    m.cur.reset(first);
+    m.next.reset({});
 
     ma_backend null_backend[] = {ma_backend_null};
     if (ma_context_init(o.null_device ? null_backend : nullptr, o.null_device ? 1 : 0, nullptr, &m.context) !=
@@ -203,6 +310,26 @@ void LiveHost::stop() {
     m.device_ok = m.context_ok = false;
 }
 
+bool LiveHost::swap_to(LiveTarget next) {
+    auto& m = *impl_;
+    if (m.in_swap.load(std::memory_order_acquire)) return false;
+    m.swap_target = next;
+    m.in_swap.store(true, std::memory_order_release);
+    m.swap_requested.store(true, std::memory_order_release);
+    return true;
+}
+
+LiveTarget LiveHost::take_retired() {
+    auto& m = *impl_;
+    if (!m.retired_ready.load(std::memory_order_acquire)) return {};
+    LiveTarget r = m.retired;
+    m.retired = {};
+    m.retired_ready.store(false, std::memory_order_release);
+    return r;
+}
+
+bool LiveHost::swapping() const { return impl_->in_swap.load(std::memory_order_acquire); }
+
 int LiveHost::sample_rate() const { return static_cast<int>(impl_->sr); }
 
 std::string LiveHost::device_name() const {
@@ -214,6 +341,8 @@ LiveStats LiveHost::take_stats() {
     LiveStats s;
     s.blocks = m.blocks.load();
     s.late = m.late.load();
+    s.swaps = m.swaps.load();
+    s.current_blocks = m.current_blocks.load();
     s.worst_load = take_double(m.worst_load);
     s.peak = take_double(m.peak);
     return s;
