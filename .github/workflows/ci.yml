@@ -5,7 +5,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-15, windows-latest]   # a fixed macOS: macos-latest went unscheduled for hours (2026-12-14)
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
