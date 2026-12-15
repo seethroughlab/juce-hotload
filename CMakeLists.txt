@@ -75,9 +75,9 @@ else()
     target_compile_options(juce-hotload-helper PRIVATE -Wall -Wextra)
 endif()
 
-add_library(hotload_live STATIC src/live.cpp src/pattern.cpp src/helper_process.cpp src/miniaudio_impl.c)
+add_library(hotload_live STATIC src/live.cpp src/pattern.cpp src/helper_process.cpp src/session.cpp src/miniaudio_impl.c)
 target_include_directories(hotload_live PUBLIC src PRIVATE ${miniaudio_SOURCE_DIR})
-target_link_libraries(hotload_live PUBLIC hotload_ipc nlohmann_json::nlohmann_json)
+target_link_libraries(hotload_live PUBLIC hotload_core hotload_ipc nlohmann_json::nlohmann_json)
 if(APPLE)
     target_link_libraries(hotload_live PUBLIC "-framework CoreFoundation" "-framework CoreAudio" "-framework AudioToolbox")
 elseif(UNIX)
@@ -90,24 +90,29 @@ else()
 endif()
 
 add_executable(juce-hotload src/main.cpp)
-target_link_libraries(juce-hotload PRIVATE hotload_core hotload_live)
+target_link_libraries(juce-hotload PRIVATE hotload_live)
 add_dependencies(juce-hotload juce-hotload-helper)
 
 include(CTest)
 if(BUILD_TESTING)
     add_executable(hotload_tests tests/test_main.cpp)
-    target_link_libraries(hotload_tests PRIVATE hotload_core hotload_live)
+    target_link_libraries(hotload_tests PRIVATE hotload_live)
     add_test(NAME hotload_tests COMMAND hotload_tests)
 
     # A tiny CLAP synth for the helper's tests: a plain file named .clap, as on Windows.
     add_library(test_sine_clap MODULE tests/fixtures/sine_clap.cpp)
     target_include_directories(test_sine_clap PRIVATE ${clap_SOURCE_DIR}/include)
     set_target_properties(test_sine_clap PROPERTIES PREFIX "" OUTPUT_NAME "Test Sine" SUFFIX ".clap")
+    # Version 2 of the same plugin, for the reload tests: same ID, another default gain.
+    add_library(test_sine_clap_v2 MODULE tests/fixtures/sine_clap.cpp)
+    target_include_directories(test_sine_clap_v2 PRIVATE ${clap_SOURCE_DIR}/include)
+    target_compile_definitions(test_sine_clap_v2 PRIVATE TEST_SINE_VERSION="2.0.0" TEST_SINE_GAIN=0.2f)
+    set_target_properties(test_sine_clap_v2 PROPERTIES PREFIX "" OUTPUT_NAME "Test Sine v2" SUFFIX ".clap")
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     add_test(NAME helper_tests
         COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/helper_test.py
                 $<TARGET_FILE:juce-hotload-helper> $<TARGET_FILE:test_sine_clap>)
     add_test(NAME live_tests
         COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/live_test.py
-                $<TARGET_FILE:juce-hotload> $<TARGET_FILE:test_sine_clap>)
+                $<TARGET_FILE:juce-hotload> $<TARGET_FILE:test_sine_clap> $<TARGET_FILE:test_sine_clap_v2>)
 endif()

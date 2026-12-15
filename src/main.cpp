@@ -3,15 +3,19 @@
 //   juce-hotload targets [project-or-build-dir] [--json] [--no-configure]
 //   juce-hotload watch   [project-or-build-dir] [--json] [--no-configure] [--config NAME]
 //                           [--interval MS] [--settle MS]
-//   juce-hotload play    <plugin.vst3|plugin.clap> [--pattern NAME] [--input SOURCE] [--tempo BPM]
-//                           [--block FRAMES] [--rate HZ] [--seconds N] [--null-device] [--json]
+//   juce-hotload play    [project-or-build-dir | plugin.vst3 | plugin.clap] [--plugin NAME] [--format vst3|clap]
+//                           [--config NAME] [--pattern NAME] [--input SOURCE] [--tempo BPM] [--block FRAMES]
+//                           [--rate HZ] [--seconds N] [--settle MS] [--null-device] [--json]
+//       plays the plugin, and swaps in each new build as it lands
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <string>
@@ -26,6 +30,7 @@
 #include "ipc.h"
 #include "live.h"
 #include "pattern.h"
+#include "session.h"
 #include "watch.h"
 
 namespace {
@@ -44,6 +49,8 @@ struct Options {
     // play
     std::string pattern;   // empty: "chord" for an instrument, "none" for an effect
     std::string input;     // empty: "pulse" for an effect, "silence" for an instrument
+    std::string plugin;    // which plugin of a project with several
+    std::string format;    // "vst3" or "clap"; empty: VST3 when there is one
     double tempo = 120;
     int block = 256;
     int rate = 48000;
@@ -56,9 +63,11 @@ void usage() {
                  "  juce-hotload targets [project-or-build-dir] [--json] [--no-configure]\n"
                  "  juce-hotload watch   [project-or-build-dir] [--json] [--no-configure] [--config NAME]\n"
                  "                          [--interval MS] [--settle MS]\n"
-                 "  juce-hotload play    <plugin.vst3|plugin.clap> [--pattern NAME] [--input SOURCE]\n"
-                 "                          [--tempo BPM] [--block FRAMES] [--rate HZ] [--seconds N]\n"
+                 "  juce-hotload play    [project-or-build-dir | plugin.vst3 | plugin.clap] [--plugin NAME]\n"
+                 "                          [--format vst3|clap] [--config NAME] [--pattern NAME] [--input SOURCE]\n"
+                 "                          [--tempo BPM] [--block FRAMES] [--rate HZ] [--seconds N] [--settle MS]\n"
                  "                          [--null-device] [--json]\n"
+                 "    plays the plugin, and swaps in each new build as it lands\n"
                  "    patterns: " << pattern_names() << "\n"
                  "    inputs (for effects): silence, sine, noise, pulse\n";
 }
@@ -88,6 +97,8 @@ bool parse(int argc, char** argv, Options* o) {
         else if (a == "--rate") { if (!next(&v)) return false; o->rate = std::clamp(std::atoi(v.c_str()), 8000, 384000); }
         else if (a == "--seconds") { if (!next(&v)) return false; o->seconds = std::max(0.0, std::atof(v.c_str())); }
         else if (a == "--null-device") o->null_device = true;
+        else if (a == "--plugin") { if (!next(&o->plugin)) return false; }
+        else if (a == "--format") { if (!next(&o->format)) return false; }
         else if (!a.empty() && a[0] == '-') return false;
         else if (!have_dir) { o->dir = from_utf8(a); have_dir = true; }
         else return false;
@@ -101,13 +112,19 @@ std::string quote(const std::string& s) { return "\"" + s + "\""; }
 bool configure(const BuildDir& b) {
     std::cerr << "Asking CMake for the targets: configuring " << utf8(b.build) << "\n";
     std::string cmd = quote(utf8(b.cmake)) + " " + quote(utf8(b.build));
+    // CMake's output (warnings included) goes to a log in the build folder, shown only if configuring fails.
+    const fs::path log = b.build / ".cmake" / "api" / "v1" / "juce-hotload-configure.log";
+    cmd += " > " + quote(utf8(log)) + " 2>&1";
 #ifdef _WIN32
     cmd = "\"" + cmd + "\"";   // cmd.exe drops the outer pair of quotes
-    cmd += " > NUL";
-#else
-    cmd += " > /dev/null";
 #endif
-    return std::system(cmd.c_str()) == 0;
+    const bool ok = std::system(cmd.c_str()) == 0;
+    if (!ok) {
+        std::ifstream in(log);
+        std::string line;
+        while (std::getline(in, line)) std::cerr << "  " << line << "\n";
+    }
+    return ok;
 }
 
 // The build folders under `dir`, each asked for its targets. Returns false (having said why) when there is none.
@@ -265,117 +282,211 @@ void on_interrupt(int) { g_interrupted = true; }
 
 double db(double v) { return v > 1e-9 ? 20.0 * std::log10(v) : -180.0; }
 
-// Plays one plugin build live: a helper loads a copy of it, and the sound card plays it through shared memory.
-int cmd_play(const Options& o) {
-    const fs::path bundle = o.dir;
-    if (!fs::exists(bundle)) {
-        std::cerr << "No plugin at " << utf8(bundle) << "\n";
-        return 1;
-    }
-    BuildCopies copies;
-    std::string err;
-    const auto copy = copies.copy(bundle, &err);
-    if (copy.empty()) {
-        std::cerr << "Cannot copy the build: " << err << "\n";
-        return 1;
-    }
+bool is_bundle(const fs::path& p) {
+    std::string ext = p.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+    return ext == ".vst3" || ext == ".clap";
+}
 
-    HelperProcess helper;
-    if (!helper.start(helper_path(), &err)) {
-        std::cerr << err << " (" << utf8(helper_path()) << ")\n";
+// The builds `play` follows: one plugin in one format, every configuration of it (or just --config).
+struct Followed {
+    fs::path bundle;
+    std::string label;   // "My Synth VST3 Debug"
+    BuildWatch watch;
+};
+
+// Picks the plugin to play from a project. Prints why when it cannot.
+bool pick_from_project(const Options& o, std::vector<Followed>* out) {
+    std::vector<BuildDir> dirs;
+    std::map<std::string, std::vector<Artifact>> arts;
+    if (!load(o, &dirs, &arts)) return false;
+    std::vector<Artifact> all;
+    for (const auto& [_, list] : arts)
+        for (const auto& a : list)
+            if ((a.format == Format::VST3 || a.format == Format::CLAP) && (o.config.empty() || a.config == o.config) &&
+                (o.plugin.empty() || a.plugin == o.plugin))
+                all.push_back(a);
+    std::vector<std::string> plugins;
+    for (const auto& a : all)
+        if (std::find(plugins.begin(), plugins.end(), a.plugin) == plugins.end()) plugins.push_back(a.plugin);
+    if (plugins.empty()) {
+        std::cerr << "No VST3 or CLAP target" << (o.plugin.empty() ? "" : " for " + o.plugin)
+                  << (o.config.empty() ? "" : " in " + o.config) << " in this project.\n";
+        return false;
+    }
+    if (plugins.size() > 1) {
+        std::cerr << "This project has several plugins; pick one with --plugin:\n";
+        for (const auto& p : plugins) std::cerr << "  " << p << "\n";
+        return false;
+    }
+    // VST3 unless asked otherwise, or unless there is only CLAP.
+    Format want = Format::VST3;
+    if (o.format == "clap") want = Format::CLAP;
+    else if (o.format.empty() && std::none_of(all.begin(), all.end(), [](const Artifact& a) { return a.format == Format::VST3; }))
+        want = Format::CLAP;
+    for (const auto& a : all) {
+        if (a.format != want) continue;
+        Followed f{a.bundle, a.plugin + " " + format_name(a.format) + (a.config.empty() ? "" : " " + a.config),
+                   BuildWatch(std::chrono::milliseconds(o.settle_ms))};
+        out->push_back(std::move(f));
+    }
+    if (out->empty()) {
+        std::cerr << "No " << (want == Format::CLAP ? "CLAP" : "VST3") << " target for " << plugins[0] << ".\n";
+        return false;
+    }
+    return true;
+}
+
+void say(const Options& o, const json& event, const std::string& text) {
+    if (o.as_json) std::cout << event.dump() << std::endl;
+    else std::cout << text << std::endl;
+}
+
+std::string describe(const LoadReport& r) {
+    std::string s = r.info.value("name", std::string("the plugin"));
+    if (!r.info.value("version", std::string()).empty()) s += " " + r.info.value("version", std::string());
+    char t[32];
+    std::snprintf(t, sizeof t, " in %.2f s", r.seconds);
+    s += t;
+    if (r.state == "carried") s += "; its state carried over (" + std::to_string(r.state_bytes) + " bytes)";
+    else if (r.state != "fresh") s += "; state " + r.state;
+    return s;
+}
+
+// Plays a plugin live, and swaps in each new build as it lands.
+int cmd_play(const Options& o) {
+    std::vector<Followed> followed;
+    if (is_bundle(o.dir)) {
+        followed.push_back({o.dir, utf8(o.dir.filename()), BuildWatch(std::chrono::milliseconds(o.settle_ms))});
+    } else if (!pick_from_project(o, &followed)) {
         return 1;
     }
-    auto loaded = helper.call({{"cmd", "load"}, {"path", utf8(copy)}}, 60000);
-    if (!loaded || !loaded->value("ok", false)) {
-        std::cerr << "The plugin did not load: "
-                  << (loaded ? loaded->value("error", std::string("unknown error")) : std::string("the helper stopped"))
-                  << "\n";
-        return 1;
+    for (auto& f : followed) f.watch.baseline(snapshot(f.bundle));
+
+    // The first build: the most recently built of those followed.
+    const Followed* first = nullptr;
+    for (const auto& f : followed) {
+        const Snapshot snap = snapshot(f.bundle);
+        if (snap.exists && (!first || snap.newest > snapshot(first->bundle).newest)) first = &f;
     }
-    const json info = (*loaded)["info"];
-    const bool instrument = info.value("instrument", false);
 
     LiveOptions lo;
     lo.null_device = o.null_device;
     lo.sample_rate = o.rate;
     lo.block = o.block;
     lo.tempo = o.tempo;
-    lo.inputs = info.value("inputs", 0);
-    lo.outputs = info.value("outputs", 2);
-    const std::string pattern = !o.pattern.empty() ? o.pattern : instrument ? "chord" : "none";
-    if (!make_pattern(pattern, &lo.pattern)) {
-        std::cerr << "No pattern called " << pattern << ". Patterns: " << pattern_names() << "\n";
+    lo.pattern_set = !o.pattern.empty();
+    lo.source_set = !o.input.empty();
+    if (!o.pattern.empty() && !make_pattern(o.pattern, &lo.pattern)) {
+        std::cerr << "No pattern called " << o.pattern << ". Patterns: " << pattern_names() << "\n";
         return 64;
     }
-    const std::string input = !o.input.empty() ? o.input : instrument ? "silence" : "pulse";
-    if (!parse_source(input, &lo.source)) {
-        std::cerr << "No input called " << input << ". Inputs: silence, sine, noise, pulse\n";
+    if (!o.input.empty() && !parse_source(o.input, &lo.source)) {
+        std::cerr << "No input called " << o.input << ". Inputs: silence, sine, noise, pulse\n";
         return 64;
     }
 
-    SharedAudio audio;
-    if (!audio.create(&err)) {
-        std::cerr << err << "\n";
-        return 1;
-    }
-    audio.block()->inputs = static_cast<std::uint32_t>(lo.inputs);
-    audio.block()->outputs = static_cast<std::uint32_t>(lo.outputs);
-    auto attached = helper.call({{"cmd", "attach"}, {"shm", audio.name()}, {"sample_rate", lo.sample_rate},
-                                 {"block", lo.block}}, 30000);
-    if (!attached || !attached->value("ok", false)) {
-        std::cerr << "The plugin could not start: "
-                  << (attached ? attached->value("error", std::string("unknown error")) : std::string("the helper stopped"))
-                  << "\n";
-        return 1;
-    }
-    audio.forget_name();
-
-    LiveHost host;
-    if (!host.start(lo, &audio, &err)) {
-        std::cerr << err << "\n";
-        return 1;
-    }
+    BuildCopies copies;
+    std::unique_ptr<Session> session;
     std::signal(SIGINT, on_interrupt);
-    if (!o.as_json)
-        std::cout << "Playing " << info.value("name", std::string("the plugin")) << " ("
-                  << info.value("format", std::string()) << (instrument ? ", instrument" : ", effect") << ") on "
-                  << (o.null_device ? std::string("no device") : host.device_name()) << " at " << host.sample_rate()
-                  << " Hz, " << lo.block << "-frame blocks, " << o.tempo << " BPM, "
-                  << (instrument ? "pattern " + pattern : "input " + input)
-                  << (o.seconds > 0 ? "" : ". Ctrl-C to stop") << "." << std::endl;
+
+    // Starts the session on its first build; the pattern and input default by what the plugin is.
+    auto begin = [&](const Followed& f) -> bool {
+        session = std::make_unique<Session>(lo, &copies);
+        const LoadReport rep = session->start(f.bundle);
+        if (!rep.ok) {
+            say(o, {{"event", "failed"}, {"build", utf8(f.bundle)}, {"error", rep.error}},
+                "Could not play " + f.label + ": " + rep.error);
+            session.reset();
+            return false;
+        }
+        const bool instrument = rep.info.value("instrument", false);
+        say(o, {{"event", "playing"}, {"build", utf8(f.bundle)}, {"info", rep.info}, {"seconds", rep.seconds}},
+            "Playing " + f.label + ": " + describe(rep) + (instrument ? ", pattern " : ", input ") +
+                (instrument ? session->options().pattern.name : source_name(session->options().source)) + ".");
+        return true;
+    };
+
+    if (first) {
+        if (!begin(*first) && followed.size() == 1 && o.seconds > 0) return 1;
+    } else {
+        say(o, {{"event", "waiting"}}, "Waiting for the first build of " + followed[0].label + "...");
+    }
+    if (session && !o.as_json)
+        std::cout << "  on " << (o.null_device ? std::string("no device") : session->host().device_name()) << " at "
+                  << session->host().sample_rate() << " Hz, " << lo.block << "-frame blocks, " << o.tempo
+                  << " BPM. Rebuild to reload" << (o.seconds > 0 ? "" : "; Ctrl-C to stop") << "." << std::endl;
 
     const auto start = std::chrono::steady_clock::now();
-    double peak = 0, worst = 0, overall_peak = 0, overall_worst = 0;
-    bool crashed = false, hung = false;
+    double peak = 0, worst = 0, overall_peak = 0, overall_worst = 0, last_line = 0;
+    bool hung = false;
+    int reloads = 0, failed_reloads = 0;
     auto last_answer = std::chrono::steady_clock::now();
-    std::uint64_t last_blocks = 0;
+    std::uint64_t last_current = 0;
     LiveStats s;
     while (!g_interrupted) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
-        const LiveStats now = host.take_stats();
-        peak = std::max(peak, now.peak);
-        worst = std::max(worst, now.worst_load);
-        overall_peak = std::max(overall_peak, now.peak);
-        overall_worst = std::max(overall_worst, now.worst_load);
-        s = now;
-        if (!helper.running()) {
-            crashed = true;
-            std::cerr << "The plugin's process stopped (a crash?). Playing silence until it is rebuilt." << std::endl;
-            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(o.interval_ms < 250 ? o.interval_ms : 250));
+        const auto now = std::chrono::steady_clock::now();
+        const double t = std::chrono::duration<double>(now - start).count();
+
+        // A new build?
+        for (auto& f : followed) {
+            const auto ev = f.watch.step(snapshot(f.bundle), now);
+            if (ev == BuildWatch::Event::Started && !o.as_json) std::cout << "Building " << f.label << "..." << std::endl;
+            if (ev != BuildWatch::Event::Ready) continue;
+            if (!session) {
+                begin(f);
+                continue;
+            }
+            const LoadReport rep = session->reload(f.bundle);
+            if (rep.ok) {
+                ++reloads;
+                hung = false;
+                last_answer = now;
+                say(o, {{"event", "reloaded"}, {"build", utf8(f.bundle)}, {"info", rep.info}, {"state", rep.state},
+                        {"state_bytes", rep.state_bytes}, {"seconds", rep.seconds}},
+                    "Reloaded " + f.label + ": " + describe(rep) + ".");
+            } else {
+                ++failed_reloads;
+                say(o, {{"event", "reload_failed"}, {"build", utf8(f.bundle)}, {"error", rep.error}},
+                    "The new build of " + f.label + " did not load (" + rep.error + "); the last one keeps playing.");
+            }
         }
-        // A helper that is alive but has answered nothing in time for 3 s is stuck, or its plugin is far too slow.
-        if (s.blocks != last_blocks) {
-            last_blocks = s.blocks;
-            last_answer = std::chrono::steady_clock::now();
-            if (hung) std::cerr << "The plugin is answering again." << std::endl;
+        if (!session) {
+            if (o.seconds > 0 && t >= o.seconds) break;
+            continue;
+        }
+
+        const std::string note = session->tick();
+        if (!note.empty()) say(o, {{"event", "crashed"}}, note);
+
+        const LiveStats now_stats = session->host().take_stats();
+        peak = std::max(peak, now_stats.peak);
+        worst = std::max(worst, now_stats.worst_load);
+        overall_peak = std::max(overall_peak, now_stats.peak);
+        overall_worst = std::max(overall_worst, now_stats.worst_load);
+        s = now_stats;
+
+        // A live helper that has answered nothing in time for 3 s is stuck, or its plugin is far too slow.
+        const bool crashed = session->current() && session->current()->crashed;
+        if (s.current_blocks != last_current || session->host().swapping()) {
+            last_current = s.current_blocks;
+            last_answer = now;
+            if (hung) say(o, {{"event", "answering"}}, "The plugin is answering again.");
             hung = false;
-        } else if (!hung && std::chrono::steady_clock::now() - last_answer > std::chrono::seconds(3)) {
+        } else if (!hung && !crashed && now - last_answer > std::chrono::seconds(3)) {
             hung = true;
-            std::cerr << "The plugin has not answered in time for 3 s: it is hung, or much too slow for "
-                      << lo.block << "-frame blocks. Playing silence." << std::endl;
+            say(o, {{"event", "hung"}},
+                "The plugin has not answered in time for 3 s: it is hung, or much too slow for " +
+                    std::to_string(lo.block) + "-frame blocks. Playing silence.");
         }
-        const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        static double last_line = 0;
+
+        if (o.as_json && t - last_line >= 1.0) {
+            last_line = t;
+            std::cout << json{{"event", "stats"}, {"t", t}, {"blocks", s.blocks}, {"late", s.late}, {"peak", peak},
+                              {"slowest", worst}}.dump() << std::endl;
+            peak = worst = 0;
+        }
         if (!o.as_json && t - last_line >= 1.0) {
             last_line = t;
             char line[160];
@@ -387,14 +498,15 @@ int cmd_play(const Options& o) {
         }
         if (o.seconds > 0 && t >= o.seconds) break;
     }
-    host.stop();
-    audio.block()->quit.store(1);
-    audio.ring_helper();
-    if (!crashed) helper.call({{"cmd", "detach"}}, 5000);
-    helper.stop();
+    const bool crashed = session && session->current() && session->current()->crashed;
+    if (session) session->stop();
     if (o.as_json)
-        std::cout << json{{"blocks", s.blocks}, {"late", s.late}, {"crashed", crashed}, {"hung", hung}, {"peak", overall_peak},
-                          {"slowest", overall_worst}}.dump() << std::endl;
+        std::cout << json{{"event", "summary"}, {"blocks", s.blocks}, {"late", s.late}, {"swaps", s.swaps},
+                          {"reloads", reloads}, {"failed_reloads", failed_reloads}, {"crashed", crashed},
+                          {"hung", hung}, {"peak", overall_peak}, {"slowest", overall_worst}}
+                         .dump()
+                  << std::endl;
+    if (!session && !first) return 2;
     return crashed ? 3 : 0;
 }
 

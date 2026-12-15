@@ -2,6 +2,10 @@
 // The live audio path: the app opens the sound card and, each block, hands the work to a helper through shared
 // memory (ipc.h), waiting only until the block's deadline. A late or missing helper costs silence, never a glitch
 // in the app or a hang.
+//
+// A new build is swapped in without a gap: the new helper starts receiving blocks alongside the old one, the notes
+// being held are played again on it, and the output crossfades from old to new over a few milliseconds. The old
+// helper is then handed back (take_retired) to be stopped.
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -14,6 +18,7 @@ namespace hotload {
 
 enum class Source { Silence, Sine, Noise, Pulse };
 bool parse_source(const std::string& s, Source* out);
+const char* source_name(Source s);
 
 struct LiveOptions {
     bool null_device = false;   // no sound card: a timer drives the callback (tests, CI)
@@ -21,28 +26,42 @@ struct LiveOptions {
     int block = 256;            // frames per helper call
     double tempo = 120.0;
     double deadline = 0.8;      // share of each callback's duration the helper may take
+    double crossfade = 0.03;    // seconds, when a new build is swapped in
     Pattern pattern;
     Source source = Source::Silence;
-    int inputs = 0, outputs = 2;   // the plugin's main-bus channels
+    // When not set, the first build picks: a chord pattern for an instrument, a pulse into an effect.
+    bool pattern_set = false, source_set = false;
 };
 
 struct LiveStats {
-    std::uint64_t blocks = 0;       // helper calls answered in time
-    std::uint64_t late = 0;         // helper calls that missed the deadline (silence)
+    std::uint64_t blocks = 0;       // helper calls answered in time, since start
+    std::uint64_t late = 0;         // helper calls that missed the deadline (silence), since start
+    std::uint64_t swaps = 0;        // builds swapped in, since start
     double worst_load = 0;          // the slowest process() since the last read, as a share of its block
     double peak = 0;                // output peak since the last read
+    std::uint64_t current_blocks = 0;   // answered in time by the helper playing now
+};
+
+// One helper's audio: its shared memory and its plugin's channel counts. Owned by the caller.
+struct LiveTarget {
+    SharedAudio* audio = nullptr;
+    int inputs = 0, outputs = 2;
 };
 
 class LiveHost {
 public:
     LiveHost();
     ~LiveHost();
-    // Opens the device. `audio` must already be attached by a helper.
-    bool start(const LiveOptions& o, SharedAudio* audio, std::string* error);
+    // Opens the device and plays `first` (already attached by its helper).
+    bool start(const LiveOptions& o, LiveTarget first, std::string* error);
     void stop();
+    // Swaps in another helper. Returns false if a swap is still under way.
+    bool swap_to(LiveTarget next);
+    // The helper the last swap retired, once the audio thread no longer touches it; empty audio otherwise.
+    LiveTarget take_retired();
+    bool swapping() const;
     int sample_rate() const;
     std::string device_name() const;
-    // Totals, and the worst load and peak since the last call.
     LiveStats take_stats();
 
     struct Impl;

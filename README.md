@@ -24,6 +24,10 @@ Built so far: **finding your plugin, noticing new builds** (milestone 1), and **
   saves and restores its state, driven by one JSON object per line on stdin/stdout. A new build gets a new helper:
   plugin code is never unloaded in place. Anything the plugin prints goes to stderr, never into the protocol.
 - **Loads a copy, never the build itself,** so the build folder is never locked (Windows) or cached (macOS).
+- **Reloads every build while it plays.** `play` follows your project: when a build lands it is copied, loaded
+  in a fresh helper, given the plugin's state from the build playing now, and crossfaded in over 30 ms, with the
+  notes being held played again on the new build. A build that fails to load is reported and the last one keeps
+  playing. After a crash, the next build starts from the state saved a few seconds before it.
 - **Plays it live.** `play` opens your sound card and runs the plugin in its helper, one block at a time through
   shared memory. The helper gets most of each block's time and no more: a late block plays as silence, and a
   crashed plugin is reported, while the app keeps running. An instrument plays a looping pattern (`chord`, `arp`,
@@ -43,12 +47,13 @@ juce-hotload watch path/to/your/project --config Debug --json
 The first time, the tool adds its query to the build folder and re-runs CMake's configure on it (with the
 build folder's own cmake and cache) so CMake answers. `--no-configure` leaves that to you.
 
-Play a build (the path of a `.vst3` or `.clap`); it prints, each second, how many blocks were on time, the slowest
-block as a share of its time, and the peak level:
+Play your plugin, then build as usual: each build is swapped in as it lands. It prints, each second, how many
+blocks were on time, the slowest block as a share of its time, and the peak level:
 
 ```
-juce-hotload play "path/to/My Synth.vst3" --pattern arp --tempo 110
-juce-hotload play "path/to/My Effect.vst3" --input pulse --block 128
+juce-hotload play path/to/your/project                     # its VST3, most recent configuration
+juce-hotload play path/to/your/project --plugin MySynth --format clap --config Debug --pattern arp
+juce-hotload play "path/to/My Effect.vst3" --input pulse   # one bundle, reloaded when it changes
 ```
 
 The helper can be tried by hand:
@@ -76,7 +81,7 @@ plugin and no sound card; `JUCE_HOTLOAD_TEST_VST3=path/to/X.vst3` adds a VST3 to
 
 ## Not yet
 
-Reloading on each build, the plugin's window, MIDI from a keyboard, audio input for effects, `.mid` files as
+The plugin's window, MIDI from a keyboard, audio input for effects, `.mid` files as
 patterns, Projucer projects: see the design doc.
 
 ## Licence

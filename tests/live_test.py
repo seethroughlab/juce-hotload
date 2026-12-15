@@ -1,13 +1,17 @@
-"""The live audio path, on miniaudio's null device (no sound card needed).
+"""The live audio path and reloading, on miniaudio's null device (no sound card needed).
 
-usage: live_test.py <juce-hotload> <Test Sine.clap>
+usage: live_test.py <juce-hotload> <Test Sine.clap> <Test Sine v2.clap>
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 
-APP, SYNTH = sys.argv[1], sys.argv[2]
+APP, SYNTH, SYNTH2 = sys.argv[1], sys.argv[2], sys.argv[3]
 failures = 0
 
 
@@ -18,38 +22,107 @@ def check(name, ok, detail=""):
         failures += 1
 
 
-def play(*args, env=None, timeout=60):
+def events(stdout):
+    out = []
+    for line in stdout.splitlines():
+        if line.startswith("{"):
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                pass
+    return out
+
+
+def play(*args, plugin=SYNTH, env=None, timeout=60):
     e = dict(os.environ)
     e.update(env or {})
-    p = subprocess.run([APP, "play", SYNTH, "--null-device", "--json", *args], capture_output=True, text=True,
+    p = subprocess.run([APP, "play", plugin, "--null-device", "--json", *args], capture_output=True, text=True,
                        env=e, timeout=timeout)
-    lines = [l for l in p.stdout.splitlines() if l.startswith("{")]
-    return p.returncode, (json.loads(lines[-1]) if lines else {}), p.stderr
+    ev = events(p.stdout)
+    summary = next((x for x in reversed(ev) if x.get("event") == "summary"), {})
+    return p.returncode, summary, p.stderr, ev
 
 
 # 2 s at 48 kHz in 256-frame blocks is 375 blocks.
-rc, r, err = play("--seconds", "2", "--pattern", "arp")
+rc, r, err, _ = play("--seconds", "2", "--pattern", "arp")
 check("plays", rc == 0 and r.get("blocks", 0) > 300, f"rc {rc}, {r}, {err.strip()[-200:]}")
 check("mostly on time", r.get("late", 999) <= r.get("blocks", 0) // 20, str(r))
 check("makes sound", r.get("peak", 0) > 0.1, str(r))
 
-rc, r, _ = play("--seconds", "1", "--pattern", "none")
+rc, r, _, _ = play("--seconds", "1", "--pattern", "none")
 check("silent with no notes", rc == 0 and r.get("peak", 1) < 1e-6, str(r))
 
 # A plugin slower than real time: every block is late, the app keeps going and quits cleanly.
-rc, r, err = play("--seconds", "1", env={"JHL_TEST_SLOW_MS": "20"})
+rc, r, err, _ = play("--seconds", "1", env={"JHL_TEST_SLOW_MS": "20"})
 check("slow plugin: late blocks, no hang", rc == 0 and r.get("late", 0) > 20, f"rc {rc}, {r}")
 
 # A plugin that crashes: the app notices and says so.
-rc, r, err = play("--seconds", "5", env={"JHL_TEST_CRASH_AFTER": "50"})
-check("crash is reported", rc == 3 and r.get("crashed") is True and "stopped" in err, f"rc {rc}, {r}")
+rc, r, err, ev = play("--seconds", "3", env={"JHL_TEST_CRASH_AFTER": "50"})
+check("crash is reported", rc == 3 and r.get("crashed") is True and any(x.get("event") == "crashed" for x in ev),
+      f"rc {rc}, {r}")
 
 # A plugin that stops answering altogether is reported as hung, and the app still quits on time.
-rc, r, err = play("--seconds", "5", env={"JHL_TEST_SLOW_MS": "10000"}, timeout=40)
-check("hang is reported", rc == 0 and r.get("hung") is True and "not answered" in err, f"rc {rc}, {r}")
+rc, r, err, _ = play("--seconds", "5", env={"JHL_TEST_SLOW_MS": "10000"}, timeout=40)
+check("hang is reported", rc == 0 and r.get("hung") is True, f"rc {rc}, {r}")
 
-rc, _, err = play("--pattern", "nonsense")
+rc, _, err, _ = play("--pattern", "nonsense")
 check("unknown pattern refused", rc == 64, f"rc {rc}")
+
+# Reloading: play a "build" of version 1, overwrite it with version 2 while it plays, and check that version 2 is
+# swapped in with version 1's state (its gain, 0.5, rather than version 2's default 0.2), with no late blocks and
+# no silent second.
+work = tempfile.mkdtemp(prefix="jhl-reload-")
+build = os.path.join(work, "Test Sine.clap")
+shutil.copyfile(SYNTH, build)
+
+
+def rebuild(src, after):
+    time.sleep(after)
+    tmp = build + ".tmp"
+    shutil.copyfile(src, tmp)
+    os.replace(tmp, build)   # as a linker would; works because the app never loads the build itself
+
+
+threading.Thread(target=rebuild, args=(SYNTH2, 2.5), daemon=True).start()
+rc, r, err, ev = play("--seconds", "6", "--pattern", "chord", "--settle", "300", plugin=build)
+reloads = [x for x in ev if x.get("event") == "reloaded"]
+check("a new build is reloaded", rc == 0 and len(reloads) == 1, f"rc {rc}, {r}, {err.strip()[-300:]}")
+if reloads:
+    check("it is the new build", reloads[0]["info"].get("version") == "2.0.0", str(reloads[0].get("info")))
+    check("its state was carried over", reloads[0].get("state") == "carried", str(reloads[0].get("state")))
+stats = [x for x in ev if x.get("event") == "stats"]
+check("no late blocks across the reload", r.get("late", 1) == 0, str(r))
+check("no silent second", len(stats) >= 4 and all(x.get("peak", 0) > 0.1 for x in stats),
+      str([round(x.get("peak", 0), 3) for x in stats]))
+# A chord of three voices peaks near 3 x gain: 1.5 with version 1's state, 0.6 if version 2 started fresh.
+check("the state is heard (gain 0.5, not 0.2)", bool(stats) and stats[-1].get("peak", 0) > 1.0,
+      str([round(x.get("peak", 0), 3) for x in stats]))
+check("one swap", r.get("swaps") == 1, str(r))
+
+# A broken build: the old one keeps playing.
+shutil.copyfile(SYNTH, build)
+def break_it():
+    time.sleep(2.0)
+    with open(build + ".tmp", "wb") as f:
+        f.write(b"not a plugin")
+    os.replace(build + ".tmp", build)
+threading.Thread(target=break_it, daemon=True).start()
+rc, r, err, ev = play("--seconds", "5", "--pattern", "chord", "--settle", "300", plugin=build)
+failed = [x for x in ev if x.get("event") == "reload_failed"]
+stats = [x for x in ev if x.get("event") == "stats"]
+check("a broken build is refused", rc == 0 and len(failed) == 1, f"rc {rc}, {r}")
+check("and the last one keeps playing", stats and all(x.get("peak", 0) > 0.1 for x in stats),
+      str([round(x.get("peak", 0), 3) for x in stats]))
+
+# After a crash, the next build starts with the state saved before it.
+shutil.copyfile(SYNTH, build)
+threading.Thread(target=rebuild, args=(SYNTH2, 4.0), daemon=True).start()
+rc, r, err, ev = play("--seconds", "7", "--pattern", "chord", "--settle", "300", plugin=build,
+                      env={"JHL_TEST_CRASH_AFTER": "300"})
+kinds = [x.get("event") for x in ev]
+reloads = [x for x in ev if x.get("event") == "reloaded"]
+check("a crash, then the next build plays", "crashed" in kinds and len(reloads) >= 1, str(kinds))
+shutil.rmtree(work, ignore_errors=True)
 
 print("live tests passed" if failures == 0 else f"{failures} live test(s) failed")
 sys.exit(1 if failures else 0)
