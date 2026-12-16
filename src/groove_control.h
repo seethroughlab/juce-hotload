@@ -22,6 +22,9 @@ public:
 
     GrooveChange handle(const std::string& line);
 
+    // Another pattern than a groove (a MIDI file), with its own tempo (0: none), taken as a change like any other.
+    GrooveChange other(const Pattern& p, double tempo);
+
     bool varied() const { return vary_; }
 
     static std::string list(int current = -1);
@@ -32,6 +35,7 @@ private:
 
     int current_ = -1;   // index in grooves(), or -1 while another pattern plays
     double fixed_tempo_ = 0;
+    double own_tempo_ = 0;   // of what other() plays
     bool vary_ = false;
 };
 

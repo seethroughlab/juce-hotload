@@ -57,6 +57,16 @@ GrooveChange GrooveControl::select(int index) {
     return c;
 }
 
+GrooveChange GrooveControl::other(const Pattern& p, double tempo) {
+    GrooveChange c;
+    c.handled = c.has_pattern = true;
+    c.pattern = p;
+    current_ = -1;
+    own_tempo_ = tempo;
+    c.tempo = fixed_tempo_ > 0 ? fixed_tempo_ : tempo;
+    return c;
+}
+
 GrooveChange GrooveControl::handle(const std::string& raw) {
     const std::string line = trim(raw);
     const auto space = line.find_first_of(" \t");
@@ -85,6 +95,7 @@ GrooveChange GrooveControl::handle(const std::string& raw) {
             return select(i);
         } else if (make_pattern(rest, &c.pattern)) {
             current_ = -1;
+            own_tempo_ = 0;
             c.has_pattern = true;
             c.text = "Next bar: " + rest;
             return c;
@@ -95,7 +106,7 @@ GrooveChange GrooveControl::handle(const std::string& raw) {
     if (word == "tempo") {
         if (rest == "auto") {
             fixed_tempo_ = 0;
-            if (current_ >= 0) c.tempo = grooves()[size_t(current_)].tempo;
+            c.tempo = current_ >= 0 ? grooves()[size_t(current_)].tempo : own_tempo_;
             c.text = "Each groove brings its own tempo" + (c.tempo > 0 ? ": " + bpm(c.tempo) : std::string()) + ".";
             return c;
         }

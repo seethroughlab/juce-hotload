@@ -290,6 +290,25 @@ def chains(ev):
     return [[os.path.basename(x["path"]) for x in c["effects"]] for c in of(ev, "chain")]
 
 
+# An instrument before an effect under development: it plays into it, is remembered, and comes out again.
+forget()
+rc, r, err, ev = live([(0.5, f"instrument {SYNTH}"), (3.4, "chain"), (3.6, "instrument off"), (3.8, "chain")],
+                      plugin=GAIN, seconds=6)
+check("an instrument plays into an effect (gain 0.5)", rc == 0 and near_all(ratios(ev, 2.0, 3.4), 0.5),
+      f"rc {rc}, {ratios(ev)}, {err.strip()[-300:]}")
+check("with no late blocks", r.get("late", 1) == 0, str(r))
+c = of(ev, "chain")
+check("chain shows it, then not", len(c) == 2 and c[0]["instrument"]["path"] == SYNTH and c[1]["instrument"] is None, str(c))
+rc, r, err, ev = live([(0.3, f"instrument {GAIN}"), (0.6, f"instrument {SYNTH}")], plugin=GAIN, seconds=2)
+check("an effect is refused as the instrument", any("not an instrument" in x["error"] for x in of(ev, "command_error")),
+      str(of(ev, "command_error")))
+rc, r, err, ev = live([(0.3, "chain")], plugin=GAIN, seconds=2)
+check("the instrument is there the next time", rc == 0 and len(of(ev, "instrument")) == 1
+      and near_all(ratios(ev, 1.0), 0.5), f"{of(ev, 'instrument')}, {ratios(ev)}")
+rc, r, err, ev = live([(0.3, f"instrument {SYNTH}")], seconds=1)
+check("no instrument goes before an instrument", len(of(ev, "command_error")) == 1, str(of(ev, "command_error")))
+forget()
+
 # chain lists; add mid-play halves the level, remove restores it, neither costs a late block.
 forget()
 rc, r, err, ev = live([(0.5, "chain"), (1.0, "add test gain"), (2.6, "chain"), (3.5, "remove 1"), (3.6, "chain")],

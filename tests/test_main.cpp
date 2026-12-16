@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 #include <set>
@@ -18,6 +19,7 @@
 #include "ipc.h"
 #include "groove_control.h"
 #include "grooves.h"
+#include "midi_file.h"
 #include "pattern.h"
 #include "watch.h"
 
@@ -468,7 +470,69 @@ void test_groove_commands() {
     CHECK(!c.handle("").handled);
 }
 
+void number(std::string* s, std::uint32_t v, int bytes) {
+    for (int i = bytes - 1; i >= 0; --i) *s += static_cast<char>(v >> (8 * i) & 255);
+}
+std::string midi_bytes(const std::string& track, int division = 96) {
+    std::string s = "MThd";
+    number(&s, 6, 4), number(&s, 1, 2), number(&s, 1, 2), number(&s, std::uint32_t(division), 2);
+    s += "MTrk";
+    number(&s, std::uint32_t(track.size()), 4);
+    return s + track;
+}
+
+void test_midi_file() {
+    using B = std::string;
+    // 3/4 at 150 BPM; an empty bar; a note on channel 1, one on 10 by running status with velocity 0 as its end.
+    const B track = B("\0\xFF\x58\x04\x03\x02\x18\x08", 8) + B("\0\xFF\x51\x03\x06\x1A\x80", 7) +
+                    B("\x82\x20\x90\x3C\x64", 5) + B("\x60\x80\x3C\0", 4) + B("\0\x99\x24\x7F", 4) +
+                    B("\x30\x24\0", 3) + B("\0\xFF\x2F\0", 4);
+    MidiSong song;
+    std::string error;
+    CHECK(parse_midi(midi_bytes(track), &song, &error));
+    CHECK(song.notes.size() == 2 && std::fabs(song.tempo - 150) < 0.01 && song.beats_per_bar == 3);
+    CHECK((song.channels == std::vector<int>{1, 10}));
+    const Pattern all = song.pattern(), drums = song.pattern(10);
+    CHECK(all.loop_beats == 3 && all.notes.size() == 2 && all.notes[0].beat == 0 && all.notes[0].length == 1);
+    CHECK(drums.notes.size() == 1 && drums.notes[0].beat == 1 && drums.notes[0].length == 0.5 && drums.notes[0].key == 36);
+    CHECK(!parse_midi("RIFF and something else", &song, &error) && !error.empty());
+    CHECK(!parse_midi(midi_bytes(B("\0\xFF\x2F\0", 4)), &song, &error));
+    CHECK(!parse_midi(midi_bytes(track, 0), &song, &error));
+    // Damaged files end in an error or in notes, never anything worse.
+    const B good = midi_bytes(track);
+    std::uint32_t seed = 1;
+    for (int i = 0; i < 20000; ++i) {
+        B bad = good.substr(0, 14 + (seed >> 8) % (good.size() - 13));
+        for (int k = 0; k < 4; ++k) {
+            seed = seed * 1664525u + 1013904223u;
+            bad[(seed >> 8) % bad.size()] = static_cast<char>(seed >> 24);
+        }
+        MidiSong s;
+        if (parse_midi(bad, &s, &error)) (void)s.pattern();
+    }
+    // Indexed or not, a pattern plays the same events.
+    for (const char* name : {"chord", "drums", "shuffle", "bonkers"}) {
+        Pattern a;
+        CHECK(make_pattern(name, &a));
+        Pattern b = a;
+        index_pattern(&b);
+        ScheduledEvent x[kMaxEvents], y[kMaxEvents];
+        bool same = true;
+        const auto less = [](const ScheduledEvent& p, const ScheduledEvent& q) {
+            return std::tie(p.frame, p.on, p.key, p.velocity) < std::tie(q.frame, q.on, q.key, q.velocity);
+        };
+        for (std::int64_t at = 0; at < 48000 * 60; at += 256) {
+            const int n = schedule(a, at, 256, 48000, 133, x, kMaxEvents), m = schedule(b, at, 256, 48000, 133, y, kMaxEvents);
+            std::sort(x, x + n, less), std::sort(y, y + m, less);
+            same = same && n == m;
+            for (int i = 0; i < n && same; ++i) same = !less(x[i], y[i]) && !less(y[i], x[i]);
+        }
+        CHECK(same);
+    }
+}
+
 int main() {
+    test_midi_file();
     test_grooves();
     test_change_at_bar();
     test_groove_commands();

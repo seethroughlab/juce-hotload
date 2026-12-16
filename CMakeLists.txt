@@ -91,7 +91,7 @@ else()
     target_compile_options(juce-hotload-helper PRIVATE -Wall -Wextra)
 endif()
 
-add_library(hotload_live STATIC src/live.cpp src/pattern.cpp src/grooves.cpp src/groove_control.cpp src/helper_process.cpp src/session.cpp src/miniaudio_impl.c)
+add_library(hotload_live STATIC src/live.cpp src/pattern.cpp src/grooves.cpp src/groove_control.cpp src/midi_file.cpp src/helper_process.cpp src/session.cpp src/miniaudio_impl.c)
 target_include_directories(hotload_live PUBLIC src PRIVATE ${miniaudio_SOURCE_DIR})
 target_link_libraries(hotload_live PUBLIC hotload_core hotload_ipc nlohmann_json::nlohmann_json)
 if(APPLE)

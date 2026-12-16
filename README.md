@@ -45,6 +45,12 @@ helper**, **played live**, **reloaded on every build**, with **the plugin's wind
 - **Hears your keyboard and pads.** Notes from every MIDI device play on top of the beat (`groove none` for just
   you); plug one in at any time. `midi` lists them, `midi 2` hears only that one, `midi off` none. Notes only for
   now: no pitch bend, aftertouch or controllers.
+- **Plays your MIDI files.** Open or drop them on the page, or `load PATH` (`--midi FILE` at the start). They loop in
+  whole bars at their own tempo and are kept for next time; `channel 10` plays one channel. Tempo changes inside a
+  file are not followed.
+- **Puts an instrument before your effect.** `instrument NAME` (or the page, or `--instrument NAME`) plays an
+  installed instrument into the effect you are building, in place of the test signal. It is remembered, with its
+  settings; `instrument off` takes it out.
 - **Opens the plugin's window.** The plugin's own editor opens in a window when `play` starts (`--no-window` to
   skip). Each new build's window opens where the last one was, at its size if the editor can resize. Closing it
   does not stop playing; a rebuild opens it again, or type `w` and Enter. The helper runs a real message loop on
@@ -138,7 +144,7 @@ so they need no third-party plugin and no sound card (the window tests open real
 
 ## Not yet
 
-An instrument before your effect, audio input for effects, `.mid` files as patterns, Projucer projects: see the design doc.
+Audio input for effects, `.mid` files as patterns, Projucer projects: see the design doc.
 
 ## Licence
 

@@ -2,6 +2,7 @@
 
 #include "grooves.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <utility>
@@ -77,6 +78,17 @@ bool make_pattern(const std::string& name, Pattern* out) {
     return true;
 }
 
+void index_pattern(Pattern* p) {
+    p->edges.clear();
+    if (p->loop_beats <= 0) return;
+    for (int i = 0; i < int(p->notes.size()); ++i) {
+        const PatternNote& n = p->notes[size_t(i)];
+        p->edges.push_back({n.beat, true, i});
+        p->edges.push_back({std::fmod(n.beat + n.length, p->loop_beats), false, i});
+    }
+    std::sort(p->edges.begin(), p->edges.end(), [](const Pattern::Edge& a, const Pattern::Edge& b) { return a.at < b.at; });
+}
+
 int schedule(const Pattern& p, std::int64_t sample_pos, int frames, double sample_rate, double tempo,
              ScheduledEvent* out, int max) {
     if (p.notes.empty() || p.loop_beats <= 0 || frames <= 0) return 0;
@@ -94,7 +106,20 @@ int schedule(const Pattern& p, std::int64_t sample_pos, int frames, double sampl
         if (f >= end || count >= max) return;
         out[count++] = {static_cast<int>(f - sample_pos), on, n.key, n.velocity};
     };
-    for (const auto& n : p.notes) {
+    if (!p.edges.empty()) {
+        // Only the edges near this block, in each repeat it touches; a sample to spare on both sides.
+        const double b0 = (double(sample_pos) - 1) / fpb, b1 = (double(end) + 1) / fpb;
+        for (double k = std::floor(b0 / L); k * L <= b1; k += 1) {
+            auto e = std::lower_bound(p.edges.begin(), p.edges.end(), b0 - k * L,
+                                      [](const Pattern::Edge& x, double at) { return x.at < at; });
+            for (; e != p.edges.end() && e->at + k * L <= b1; ++e) {
+                const std::int64_t f = frame_of(e->at, k);
+                const PatternNote& n = p.notes[size_t(e->note)];
+                if (f >= sample_pos && f < end && count < max)
+                    out[count++] = {static_cast<int>(f - sample_pos), e->on, n.key, n.velocity};
+            }
+        }
+    } else for (const auto& n : p.notes) {
         emit(n.beat, true, n);
         emit(std::fmod(n.beat + n.length, L), false, n);
     }

@@ -164,7 +164,7 @@ for line in p.stdout:
 
 
 def ask(path, body=None, headers=None):
-    req = urllib.request.Request(url + path, data=body.encode() if body is not None else None, headers=headers or {})
+    req = urllib.request.Request(url + path, data=body.encode("latin1") if body is not None else None, headers=headers or {})
     try:
         with urllib.request.urlopen(req, timeout=5) as r:
             return r.status, r.read().decode()
@@ -184,6 +184,14 @@ check("the plugin and the pattern are shown", state["plugin"]["instrument"] and 
 ask("command", "groove waltz", mine)
 time.sleep(1)
 check("a command from the page works", json.loads(ask("state")[1])["pattern"] == "waltz")
+track = b"\x00\x90\x48\x7f\x60\x80\x48\x00\x00\xff\x2f\x00"
+song = b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x00\x60MTrk" + len(track).to_bytes(4, "big") + track
+check("something that is no MIDI file is refused", ask("midi?name=x.mid", "hello", mine)[0] == 422)
+check("a MIDI file can be sent", ask("midi?name=..%2F..%2FOne%20note.mid", song.decode("latin1"), mine)[0] == 200)
+time.sleep(1)
+state = json.loads(ask("state")[1])
+check("it is kept under its own name, and plays", state["files"] == ["One note"] and state["pattern"] == "One note"
+      and any(n[1] == 72 for n in state["notes"]), str(state["files"]) + str(state["pattern"]))
 ask("command", "quit", mine)
 out, _ = p.communicate(timeout=20)
 r = next((x for x in events(out) if x.get("event") == "summary"), {})

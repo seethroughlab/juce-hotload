@@ -35,8 +35,11 @@ dialog{border:2px solid var(--ink);border-radius:8px;width:min(560px,92vw);paddi
 <section><h2>Beat</h2><div class="bits" style="margin:0 0 12px"><label for="bpm">Tempo</label>
 <input id="bpm" type="number" min="20" max="400" style="width:90px"><button id="auto">Each groove's own</button>
 <button id="vary">Vary</button><button id="silent">No beat (play it yourself)</button></div><div id="grooves"></div></section>
+<section id="drop"><h2>MIDI files</h2><div class="bits" style="margin:0"><button id="open">Open MIDI files</button>
+<input id="file" type="file" accept=".mid,.midi" multiple hidden><span class="dim">or drop them anywhere on this page. They are kept for next time.</span></div>
+<div class="bits" id="files"></div><div class="bits" id="channels"></div></section>
 <div id="say" role="status"></div>
-<dialog id="pick"><label for="q">Add an installed effect</label><br><input id="q" placeholder="Search" style="width:100%;margin-top:8px"><div id="found"></div>
+<dialog id="pick"><label for="q" id="what"></label><br><input id="q" placeholder="Search" style="width:100%;margin-top:8px"><div id="found"></div>
 <div class="bits"><button id="close">Cancel</button></div></dialog>
 )PAGE" R"PAGE(<script>{
 const $=i=>document.getElementById(i),el=(t,p={},...k)=>{const e=Object.assign(document.createElement(t),p);e.append(...k);return e};
@@ -48,20 +51,24 @@ for(const k in DR)$('pads').append(el('button',{textContent:DR[k],onpointerdown:
 const wire=()=>el('div',{className:'wire'});
 const b=(t,c,l)=>{const x=el('button',{textContent:t,onclick:()=>cmd(c)});x.setAttribute('aria-label',l||t);return x};
 function chain(){
- const c=$('chain'),key=JSON.stringify([S.plugin,S.source,S.effects?.map(e=>[e.name,e.bypassed,e.failed])]);
+ const c=$('chain'),key=JSON.stringify([S.plugin,S.source,S.instrument?.name,S.instrument?.failed,S.effects?.map(e=>[e.name,e.bypassed,e.failed])]);
  if(key===drawn)return;drawn=key;c.replaceChildren();
- c.append(el('div',{className:'box'},el('small',{textContent:S.plugin?.instrument===false?'Test signal':'Notes'}),el('b',{textContent:S.source||''})),wire());
+ const fx=S.plugin&&!S.plugin.instrument&&S.plugin.inputs>0,I=S.instrument;
+ c.append(el('div',{className:'box'},el('small',{textContent:fx&&!I?'Test signal':'Notes'}),el('b',{textContent:S.source||''})),wire());
+ if(I)c.append(el('div',{className:'box'+(I.failed?' off':'')},el('small',{textContent:I.failed?'Crashed or hung, silent':'Instrument'}),el('b',{textContent:I.name}),
+  el('div',{className:'row'},b('Open','instrument open','Open '+I.name),el('button',{textContent:'Change',onclick:()=>pick(1)}),b('Remove','instrument off'))),wire());
+ else if(fx)c.append(el('button',{textContent:'+ Add instrument',style:'flex:none;align-self:center;min-height:64px',onclick:()=>pick(1)}),wire());
  c.append(el('div',{className:'box mine'},el('small',{textContent:'Your plugin, reloads on every build',style:'color:inherit'}),el('b',{textContent:S.plugin?.name||'No build yet'}),el('div',{className:'row'},b('Open windows','w'))));
  (S.effects||[]).forEach((e,i)=>{const n=i+1;c.append(wire(),el('div',{className:'box'+(e.bypassed||e.failed?' off':'')},
   el('small',{textContent:e.failed?'Crashed or hung, skipped':e.bypassed?'Bypassed':'Effect '+n}),el('b',{textContent:e.name}),
   el('div',{className:'row'},b('Open','open '+n,'Open '+e.name),b(e.bypassed?'Turn on':'Bypass','bypass '+n),
    ...(i?[b('◀',`move ${n} ${n-1}`,'Move '+e.name+' earlier')]:[]),...(n<S.effects.length?[b('▶',`move ${n} ${n+1}`,'Move '+e.name+' later')]:[]),b('Remove','remove '+n))))});
- c.append(wire(),el('button',{textContent:'+ Add effect',style:'flex:none;align-self:center;min-height:64px',onclick:pick}),wire(),
+ c.append(wire(),el('button',{textContent:'+ Add effect',style:'flex:none;align-self:center;min-height:64px',onclick:()=>pick(0)}),wire(),
   el('div',{className:'box',style:'flex:0 0 130px;min-width:0'},el('small',{textContent:'Out'}),el('b',{textContent:S.device||'Speakers'})));
 }
-async function pick(){$('pick').showModal();$('q').value='';$('q').focus();if(!plugins)plugins=await(await fetch('/plugins')).json();found()}
+let front=0;async function pick(f){front=f;$('what').textContent=f?'Choose an installed instrument to play into your effect':'Add an installed effect';$('pick').showModal();$('q').value='';$('q').focus();if(!plugins)plugins=await(await fetch('/plugins')).json();found()}
 function found(){const q=$('q').value.toLowerCase();$('found').replaceChildren(...plugins.filter(p=>p.name.toLowerCase().includes(q)).map(p=>
- el('button',{onclick:()=>{cmd(`add ${(S.effects?.length||0)+1} ${p.path}`);$('pick').close()}},p.name+' ',el('small',{className:'dim',textContent:p.format}))))}
+ el('button',{onclick:()=>{cmd(front?'instrument '+p.path:`add ${(S.effects?.length||0)+1} ${p.path}`);$('pick').close()}},p.name+' ',el('small',{className:'dim',textContent:p.format}))))}
 $('q').oninput=()=>plugins&&found();$('close').onclick=()=>$('pick').close();
 $('auto').onclick=()=>cmd('tempo auto');$('vary').onclick=()=>cmd('vary');$('silent').onclick=()=>cmd('groove none');
 $('bpm').onchange=e=>cmd('tempo '+e.target.value);
@@ -69,6 +76,14 @@ let dk='';function devices(){const d=S.midi||[],k=JSON.stringify(d);if(k===dk)re
  $('devices').replaceChildren(...(d.length?[...d.map((x,i)=>el('button',{textContent:x.name+(x.on?' (on)':''),className:x.on?'on':'',onclick:()=>cmd('midi '+(i+1))})),b('All','midi all'),b('None','midi off')]:['none found; plug one in']))}
 function grooves(){const g=$('grooves');if(!g.children.length)for(const x of S.grooves||[])g.append(el('button',{onclick:()=>cmd('groove '+x.name)},x.name,el('small',{textContent:x.tempo+' BPM, '+x.feel})));
  (S.grooves||[]).forEach((x,i)=>g.children[i].classList.toggle('on',x.name===S.pattern));$('vary').classList.toggle('on',!!S.vary);$('silent').classList.toggle('on',S.pattern==='none')}
+async function send(list){for(const f of list){const r=await fetch('/midi?name='+encodeURIComponent(f.name),{method:'POST',headers:{'X-Hotload':'1','Content-Type':'audio/midi'},body:f}).catch(()=>null);
+ if(!r?.ok){note=f.name+' was not loaded: '+(r?await r.text()||'it is too big':'juce-hotload did not answer');noteT=performance.now()}}}
+let note='',noteT=-1e9,fk='';
+$('open').onclick=()=>$('file').click();$('file').onchange=async e=>{await send([...e.target.files]);e.target.value=''};
+addEventListener('dragover',e=>e.preventDefault());addEventListener('drop',e=>{e.preventDefault();send([...e.dataTransfer.files])});
+function files(){const g=S.song||{},k=JSON.stringify([S.files,g]);if(k===fk)return;fk=k;
+ $('files').replaceChildren(...(S.files||[]).map(n=>el('button',{textContent:n,className:n===g.name?'on':'',onclick:()=>cmd('load '+n)})));
+ $('channels').replaceChildren(...(g.channels?.length>1?[el('span',{className:'dim',textContent:'Channels of '+g.name}),...[0,...g.channels].map(c=>el('button',{textContent:c?c+(c===10?' (drums)':''):'All',className:c===g.channel?'on':'',onclick:()=>cmd('channel '+(c||'all'))}))]:[]))}
 async function poll(){
  try{const r=await fetch('/state');S=await r.json();if(lost){last=-1;lost=false;drawn=''}
   const t=performance.now();if(last<0)last=S.notes?.at(-1)?.[0]||0;for(const n of S.notes||[])if(n[0]>last){last=n[0];notes.push({t,key:n[1],v:n[2],live:n[3]})}
@@ -76,12 +91,12 @@ async function poll(){
   $('info').textContent=S.plugin?`${S.plugin.format} ${S.plugin.version||''}, ${S.late||0} late blocks, ${S.reloads||0} reloads`:'';
   $('bar').textContent=S.tempo?`${+S.tempo.toFixed(1)} BPM, beat ${Math.floor(S.beats)+1}`:'';
   if(document.activeElement!==$('bpm')&&S.tempo)$('bpm').value=+S.tempo.toFixed(1);
-  $('say').textContent=S.message||'';chain();devices();grooves();
+  $('say').textContent=performance.now()-noteT<8000?note:S.message||'';chain();devices();grooves();files();
  }catch{if(!lost){lost=true;$('say').textContent='juce-hotload has stopped. Start play again to continue.'}}
  setTimeout(poll,60)}
 function draw(){const c=$('roll'),w=c.clientWidth,h=c.clientHeight,d=devicePixelRatio||1;if(c.width!==Math.round(w*d)||c.height!==Math.round(h*d)){c.width=Math.round(w*d);c.height=Math.round(h*d)}
  const g=c.getContext('2d'),now=performance.now(),span=8000;g.setTransform(d,0,0,d,0,0);g.clearRect(0,0,w,h);
- notes=notes.filter(n=>now-n.t<span);const keys=[...new Set([...(S.plugin?.instrument===false?[]:Object.keys(DR).map(Number)),...notes.map(n=>n.key)])].sort((a,b)=>a-b);
+ notes=notes.filter(n=>now-n.t<span);const keys=[...new Set([...(S.plugin?.instrument===false&&!S.instrument||S.song?.name?[]:Object.keys(DR).map(Number)),...notes.map(n=>n.key)])].sort((a,b)=>a-b);
  const rh=h/Math.max(1,keys.length),lab=92;g.font='13px Helvetica Neue,Arial';g.textBaseline='middle';
  keys.forEach((k,i)=>{const y=h-(i+.5)*rh;g.fillStyle='#e6e6e2';g.fillRect(lab,y,w,1);if(rh>=12){g.fillStyle='#5c5c57';g.fillText(`${k} ${DR[k]||''}`,8,y)}});
  for(const n of notes){const x=w-8-(now-n.t)/span*(w-lab-8),y=h-(keys.indexOf(n.key)+.5)*rh,s=Math.min(rh*.8,20)*(.45+.55*n.v);g.fillStyle=n.live?'#c8321a':'#151514';g.fillRect(x-3,y-s/2,6,s)}

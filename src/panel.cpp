@@ -32,7 +32,8 @@ Panel::~Panel() {
 }
 
 bool Panel::start(int port, std::function<void(std::string)> command,
-                  std::function<void(int key, float velocity)> note, std::function<std::string()> plugins) {
+                  std::function<void(int key, float velocity)> note, std::function<std::string()> plugins,
+                  std::function<std::string(std::string name, std::string bytes)> midi_file) {
     Impl& m = *impl_;
     // Other web pages must not drive this: only our own address as the host (no DNS rebinding), and a header on
     // every POST, which a page from elsewhere cannot send without a permission we never give.
@@ -44,7 +45,7 @@ bool Panel::start(int port, std::function<void(std::string)> command,
         r.status = 403;
         return httplib::Server::HandlerResponse::Handled;
     });
-    m.server.set_payload_max_length(4096);
+    m.server.set_payload_max_length(4u << 20);
     m.server.Get("/", [](const httplib::Request&, httplib::Response& r) { r.set_content(kPanelPage, "text/html; charset=utf-8"); });
     m.server.Get("/state", [&m](const httplib::Request&, httplib::Response& r) {
         const std::lock_guard<std::mutex> g(m.lock);
@@ -54,11 +55,16 @@ bool Panel::start(int port, std::function<void(std::string)> command,
         r.set_content(plugins(), "application/json");
     });
     m.server.Post("/command", [command](const httplib::Request& q, httplib::Response&) {
-        command(q.body.substr(0, q.body.find_first_of("\r\n")));
+        if (q.body.size() <= 4096) command(q.body.substr(0, q.body.find_first_of("\r\n")));
     });
     m.server.Post("/note", [note](const httplib::Request& q, httplib::Response&) {
         const int key = std::atoi(q.body.c_str());
         if (key >= 0 && key < 128) note(key, 0.9f);
+    });
+    m.server.Post("/midi", [midi_file](const httplib::Request& q, httplib::Response& r) {
+        const std::string error = midi_file(q.has_param("name") ? q.get_param_value("name") : "MIDI", q.body);
+        if (!error.empty()) r.status = 422;
+        r.set_content(error, "text/plain; charset=utf-8");
     });
     if (port > 0) m.port = m.server.bind_to_port("127.0.0.1", port) ? port : 0;
     else m.port = m.server.bind_to_any_port("127.0.0.1");

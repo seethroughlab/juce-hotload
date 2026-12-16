@@ -18,7 +18,18 @@ struct Pattern {
     double loop_beats = 4;
     double beats_per_bar = 4;   // a change of pattern waits for the next bar
     std::vector<PatternNote> notes;
+
+    // Every note's start and end by its place in the loop, from index_pattern: so that a song of thousands of notes
+    // costs a block no more than a bar of drums. Empty: schedule() looks at every note.
+    struct Edge {
+        double at;
+        bool on;
+        int note;
+    };
+    std::vector<Edge> edges;
 };
+
+void index_pattern(Pattern* p);
 
 // "chord", "arp", "bass", "climb", "hit", "drums", "kit", "none", or a groove's name (grooves.h). Returns false when
 // the name is unknown.

@@ -44,6 +44,7 @@
 #include "memory.h"
 #include "groove_control.h"
 #include "grooves.h"
+#include "midi_file.h"
 #include "midi_in.h"
 #include "panel.h"
 #include "pattern.h"
@@ -71,6 +72,8 @@ struct Options {
     double tempo = 120;
     bool tempo_set = false;   // otherwise a groove brings its own
     bool vary = false;
+    std::string instrument;   // --instrument: before the plugin, when it is an effect
+    std::string midi_file;    // --midi
     bool panel = true;        // the page that shows the chain
     int panel_port = 0;       // any free one
     int block = 256;
@@ -93,6 +96,8 @@ void usage() {
                  "    plays the plugin (through the effects), and swaps in each new build as it lands\n"
                  "    patterns: " << pattern_names() << "\n"
                  "    a page in your browser shows the chain and the notes (--no-panel: none; --panel-port N)\n"
+                 "    --instrument NAME|PATH: an installed instrument played into your effect\n"
+                 "    --midi FILE: plays a MIDI file, over and over\n"
                  "    --vary: a groove changes a little on each repeat, with fills\n"
                  "    inputs (for effects): silence, sine, noise, pulse\n"
                  "    while it plays, type help and Enter for the commands: the groove, the tempo, the effects\n"
@@ -123,6 +128,8 @@ bool parse(int argc, char** argv, Options* o) {
         else if (a == "--input") { if (!next(&o->input)) return false; }
         else if (a == "--tempo") { if (!next(&v)) return false; o->tempo = std::clamp(std::atof(v.c_str()), 20.0, 400.0); o->tempo_set = true; }
         else if (a == "--vary") o->vary = true;
+        else if (a == "--instrument") { if (!next(&v)) return false; o->instrument = v; }
+        else if (a == "--midi") { if (!next(&v)) return false; o->midi_file = v; }
         else if (a == "--no-panel") o->panel = false;
         else if (a == "--panel-port") { if (!next(&v)) return false; o->panel_port = std::atoi(v.c_str()); }
         else if (a == "--block") { if (!next(&v)) return false; o->block = std::clamp(std::atoi(v.c_str()), 16, kMaxFrames); }
@@ -427,7 +434,31 @@ int cmd_play(const Options& o) {
         return 64;
     }
 
+    MidiSong song;           // the MIDI file loaded last
+    fs::path song_file;
+    int song_channel = 0;    // 0: all of them
+    if (!o.midi_file.empty()) {
+        std::string error;
+        song_file = from_utf8(o.midi_file);
+        if (!read_midi(song_file, &song, &error)) {
+            std::cerr << "Cannot play " << o.midi_file << ": " << error << "\n";
+            return 66;
+        }
+        lo.pattern = song.pattern();
+        lo.pattern_set = true;
+        if (!o.tempo_set && song.tempo > 0) lo.tempo = song.tempo;
+    }
+
     SessionOptions so;
+    if (!o.instrument.empty()) {
+        const auto found = find_installed(o.instrument);
+        if (found.size() != 1) {
+            std::cerr << (found.empty() ? "No installed plugin matches " : "Several plugins match ") << o.instrument << "\n";
+            for (const auto& f : found) std::cerr << "  " << utf8(f) << "\n";
+            return 64;
+        }
+        so.instrument = found[0];
+    }
     so.windows = o.windows;
     for (const auto& e : o.effects) so.effects.push_back(from_utf8(e));
     so.restore_chain = o.effects.empty();
@@ -494,6 +525,9 @@ int cmd_play(const Options& o) {
     std::uint64_t late_seen = 0;
     GrooveControl groove(o.pattern, o.tempo_set ? o.tempo : 0, o.vary);
 
+    if (!o.midi_file.empty()) groove.other(lo.pattern, song.tempo);
+    std::vector<fs::path> kept = midi_files();
+
     auto command_error = [&](const std::string& line, const std::string& error, const json& matches = nullptr) {
         json ev = {{"event", "command_error"}, {"command", line}, {"error", error}};
         std::string text = error + ".";
@@ -502,6 +536,37 @@ int cmd_play(const Options& o) {
             for (const auto& m : matches) text += "\n  " + m.get<std::string>();
         }
         say(o, ev, text);
+    };
+    // The installed plugin meant by `name`; false (and told) when there is none, or several.
+    auto installed = [&](const std::string& line, std::string name, const std::string& what, fs::path* out) {
+        if (name.size() > 1 && (name.front() == '"' || name.front() == '\'') && name.back() == name.front())
+            name = name.substr(1, name.size() - 2);
+        if (name.empty()) {
+            command_error(line, "Which " + what + "? Type part of its name after the command");
+            return false;
+        }
+        const auto found = find_installed(name);
+        if (found.empty()) {
+            std::string where;
+            for (const auto& f : plugin_folders()) where += (where.empty() ? "" : ", ") + utf8(f);
+            command_error(line, "No installed " + what + " matches \"" + name + "\" (looked in " + where + ")");
+            return false;
+        }
+        if (found.size() > 1) {
+            json matches = json::array();
+            for (const auto& f : found) matches.push_back(utf8(f));
+            command_error(line, "Several " + what + "s match \"" + name + "\"; use a longer name or its path", matches);
+            return false;
+        }
+        *out = found[0];
+        return true;
+    };
+    const auto play_change = [&](const GrooveChange& c, const std::string& text) {
+        if (c.has_pattern) pattern_name = c.pattern.name;
+        if (c.has_pattern || c.tempo > 0)
+            session->host().change_at_next_bar(c.has_pattern ? &c.pattern : nullptr, c.tempo);
+        say(o, {{"event", "groove"}, {"pattern", c.has_pattern ? json(c.pattern.name) : json()},
+                {"tempo", c.tempo > 0 ? json(c.tempo) : json()}, {"text", text}}, text);
     };
     // One command: chain, add [POS] NAME, remove N, bypass N, move N M, open N, w, help, quit.
     auto run_command = [&](const std::string& line) {
@@ -527,6 +592,9 @@ int cmd_play(const Options& o) {
                 "groove NAME       that groove (or its number); grooves lists them",
                 "tempo BPM         that tempo for every groove; tempo auto: each brings its own",
                 "midi              the MIDI devices; midi N hears only that one, midi all, midi off",
+                "load NAME         a kept MIDI file (or any file's path); files lists those kept",
+                "channel N         only that channel of the MIDI file; channel all",
+                "instrument NAME   an installed instrument played into your effect; instrument off",
                 "vary              each repeat a little different, on or off",
                 "chain             the effects, in order",
                 "add NAME          an installed effect (part of its name, or its full path) at the end",
@@ -560,14 +628,78 @@ int cmd_play(const Options& o) {
             return;
         }
         if (const GrooveChange c = groove.handle(line); c.handled) {
-            if (c.has_pattern) pattern_name = c.pattern.name;
-            if (c.has_pattern || c.tempo > 0)
-                session->host().change_at_next_bar(c.has_pattern ? &c.pattern : nullptr, c.tempo);
-            say(o, {{"event", "groove"}, {"pattern", c.has_pattern ? json(c.pattern.name) : json()},
-                    {"tempo", c.tempo > 0 ? json(c.tempo) : json()}, {"text", c.text}}, c.text);
+            if (c.has_pattern) {
+                song = {};
+                song_file.clear();
+            }
+            play_change(c, c.text);
             return;
         }
         std::string error;
+        // What follows the command, spaces and all.
+        std::string tail = line.substr(std::min(line.size(), line.find_first_not_of(" \t") + cmd.size()));
+        tail.erase(0, std::min(tail.size(), tail.find_first_not_of(" \t")));
+        while (!tail.empty() && (tail.back() == ' ' || tail.back() == '\t')) tail.pop_back();
+        if (cmd == "files") {
+            kept = midi_files();
+            json list = json::array();
+            std::string text = kept.empty() ? "No MIDI files kept yet; load one by its path" : "MIDI files:";
+            for (const auto& f : kept) {
+                list.push_back(utf8(f.stem()));
+                text += "\n  " + utf8(f.stem());
+            }
+            say(o, {{"event", "files"}, {"files", list}}, text);
+            return;
+        }
+        if (cmd == "load") {
+            if (tail.size() > 1 && (tail.front() == '"' || tail.front() == '\'') && tail.back() == tail.front())
+                tail = tail.substr(1, tail.size() - 2);
+            if (tail.empty()) return command_error(line, "Load what? Type a MIDI file's path, or the name of one kept");
+            kept = midi_files();
+            fs::path file;
+            std::error_code ec;
+            for (const auto& f : kept)
+                if (utf8(f.stem()) == tail) file = f;
+            if (file.empty() && fs::is_regular_file(from_utf8(tail), ec)) file = from_utf8(tail);
+            if (file.empty()) return command_error(line, "No MIDI file " + tail);
+            MidiSong next;
+            if (!read_midi(file, &next, &error)) return command_error(line, "Cannot play " + utf8(file.filename()) + ": " + error);
+            song = std::move(next);
+            song_file = file;
+            song_channel = 0;
+            std::string text = "Next bar: " + song.name + ", " + std::to_string(song.notes.size()) + " notes";
+            if (song.channels.size() > 1) text += " on " + std::to_string(song.channels.size()) + " channels";
+            if (song.tempo_changes) text += "; it changes tempo, which is not followed";
+            return play_change(groove.other(song.pattern(), song.tempo), text + ".");
+        }
+        if (cmd == "channel") {
+            if (song.notes.empty()) return command_error(line, "No MIDI file is playing");
+            const int c = tail == "all" ? 0 : static_cast<int>(number(tail));
+            if (tail != "all" && std::find(song.channels.begin(), song.channels.end(), c) == song.channels.end())
+                return command_error(line, "The file has no notes on channel " + tail);
+            song_channel = c;
+            return play_change(groove.other(song.pattern(c), song.tempo),
+                               "Next bar: " + song.name + (c ? ", channel " + std::to_string(c) : ", every channel") + ".");
+        }
+        if (cmd == "instrument") {
+            if (tail == "off") {
+                if (!session->remove_instrument(&error)) return command_error(line, error);
+            } else if (tail == "open") {
+                if (!o.windows) return command_error(line, "the windows are off (--no-window)");
+                if (!session->open_instrument(&error)) return command_error(line, error);
+            } else {
+                fs::path found;
+                if (!installed(line, tail, "instrument", &found)) return;
+                if (!session->set_instrument(found, &error))
+                    return command_error(line, "Could not use " + utf8(found.filename()) + ": " + error);
+                if (pattern_name == "none" && !lo.pattern_set) {
+                    Pattern chord;   // something to hear it by
+                    make_pattern("chord", &chord);
+                    play_change(groove.other(chord, 0), "");
+                }
+            }
+            return tell(session->take_notices());
+        }
         if (cmd[0] == 'w' && args.empty()) {
             if (!o.windows) return command_error(line, "the windows are off (--no-window)");
             session->open_windows();
@@ -598,23 +730,10 @@ int cmd_play(const Options& o) {
             }
             const auto first = rest.find_first_not_of(" \t"), last = rest.find_last_not_of(" \t");
             std::string name = first == std::string::npos ? std::string() : rest.substr(first, last - first + 1);
-            if (name.size() > 1 && (name.front() == '"' || name.front() == '\'') && name.back() == name.front())
-                name = name.substr(1, name.size() - 2);
-            if (name.empty()) return command_error(line, "add what? Type add and part of an effect's name");
-            const auto found = find_installed(name);
-            if (found.empty()) {
-                std::string where;
-                for (const auto& f : plugin_folders()) where += (where.empty() ? "" : ", ") + utf8(f);
-                return command_error(line, "No installed effect matches \"" + name + "\" (looked in " + where + ")");
-            }
-            if (found.size() > 1) {
-                json matches = json::array();
-                for (const auto& f : found) matches.push_back(utf8(f));
-                return command_error(
-                    line, "Several effects match \"" + name + "\"; add one by a longer name or its path", matches);
-            }
-            if (!session->add_effect(found[0], at, &error))
-                return command_error(line, "Could not add " + utf8(found[0].filename()) + ": " + error);
+            fs::path found;
+            if (!installed(line, name, "effect", &found)) return;
+            if (!session->add_effect(found, at, &error))
+                return command_error(line, "Could not add " + utf8(found.filename()) + ": " + error);
         } else if (cmd == "remove" || cmd == "bypass" || cmd == "open") {
             const std::size_t n = args.size() == 1 ? number(args[0]) : 0;
             if (!n) return command_error(line, "Which effect? Type " + cmd + " and its number (chain lists them)");
@@ -668,15 +787,21 @@ int cmd_play(const Options& o) {
             for (const auto& n : session->host().played())
                 notes.push_back({n.number, n.key, std::round(double(n.velocity) * 100) / 100, n.live});
             st["plugin"] = playing_info;
-            st["source"] = !instrument ? std::string(source_name(session->options().source))
+            const json chain = session->chain_json();
+            st["instrument"] = chain["instrument"];
+            st["source"] = !instrument && !session->instrument() ? std::string(source_name(session->options().source))
                            : pattern_name == "none" ? std::string("MIDI only") : pattern_name;
-            st["effects"] = session->chain_json()["effects"];
+            st["effects"] = chain["effects"];
             st["beats"] = session->host().beats();
             st["tempo"] = session->host().tempo();
             st["device"] = o.null_device ? std::string("No sound card") : session->host().device_name();
             st["reloads"] = reloads;
             st["late"] = late_seen;
         }
+        json files = json::array();
+        for (const auto& f : kept) files.push_back(utf8(f.stem()));
+        st["files"] = files;
+        st["song"] = {{"name", song.name}, {"channels", song.channels}, {"channel", song_channel}};
         st["grooves"] = grooves_list;
         st["midi"] = devices;
         st["notes"] = notes;
@@ -700,6 +825,14 @@ int cmd_play(const Options& o) {
                     list.push_back({{"name", utf8(p.stem())}, {"path", utf8(p)},
                                     {"format", p.extension() == ".clap" ? "CLAP" : "VST3"}});
                 return list.dump(-1, ' ', false, json::error_handler_t::replace);
+            },
+            [](std::string name, std::string bytes) {
+                std::string error;
+                const fs::path file = keep_midi(name, bytes, &error);
+                if (file.empty()) return error;
+                const std::lock_guard<std::mutex> lock(lines_mutex);
+                lines.push_back("load " + utf8(file.stem()));
+                return std::string();
             });
         if (up) {
             publish();
