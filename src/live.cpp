@@ -118,6 +118,21 @@ struct LiveHost::Impl {
     std::uint64_t played_count = 0;
     std::atomic<double> now_beats{0}, now_tempo{0};
 
+    // Everything sent to the device, over and over in the same few minutes of memory (made before it starts).
+    std::vector<std::atomic<float>> kept;
+    std::atomic<std::uint64_t> kept_frames{0};
+
+    void keep(const float* out, int frames) {
+        const std::uint64_t size = kept.size() / 2, at = kept_frames.load(std::memory_order_relaxed);
+        if (size == 0) return;
+        for (int i = 0; i < frames; ++i) {
+            const std::size_t k = static_cast<std::size_t>((at + std::uint64_t(i)) % size) * 2;
+            kept[k].store(out[i * 2], std::memory_order_relaxed);
+            kept[k + 1].store(out[i * 2 + 1], std::memory_order_relaxed);
+        }
+        kept_frames.store(at + std::uint64_t(frames), std::memory_order_release);
+    }
+
     void show(const ScheduledEvent& e, bool live) {
         if (!e.on) return;
         const std::uint64_t n = ++played_count;
@@ -448,6 +463,7 @@ struct LiveHost::Impl {
             at += n;
         }
         store_max(peak, out_peak);
+        keep(out, frames);
     }
 };
 
@@ -507,6 +523,9 @@ bool LiveHost::start(const LiveOptions& o, LiveTarget first, const std::vector<L
     }
     m.device_ok = true;
     m.sr = m.device.sampleRate;
+    // Two seconds more than is ever asked for, so that what is being read is not being written over.
+    m.kept = std::vector<std::atomic<float>>((kKeptSeconds + 2) * static_cast<std::size_t>(m.sr) * 2);
+    m.kept_frames.store(0);
     if (ma_device_start(&m.device) != MA_SUCCESS) {
         *error = "cannot start the audio device";
         stop();
@@ -628,6 +647,21 @@ std::vector<LiveHost::PlayedNote> LiveHost::played() const {
     std::sort(out.begin(), out.end(), [](const PlayedNote& a, const PlayedNote& b) { return a.number < b.number; });
     return out;
 }
+std::vector<float> LiveHost::heard(double seconds) const {
+    const auto& m = *impl_;
+    const std::uint64_t to = m.kept_frames.load(std::memory_order_acquire), size = m.kept.size() / 2;
+    if (size == 0) return {};
+    const double most = std::clamp(seconds, 0.0, double(kKeptSeconds)) * double(m.sr);
+    const std::uint64_t n = std::min(to, static_cast<std::uint64_t>(most));
+    std::vector<float> out(static_cast<std::size_t>(n) * 2);
+    for (std::uint64_t i = 0; i < n; ++i) {
+        const std::size_t k = static_cast<std::size_t>((to - n + i) % size) * 2;
+        out[std::size_t(i) * 2] = m.kept[k].load(std::memory_order_relaxed);
+        out[std::size_t(i) * 2 + 1] = m.kept[k + 1].load(std::memory_order_relaxed);
+    }
+    return out;
+}
+
 double LiveHost::beats() const { return impl_->now_beats.load(std::memory_order_relaxed); }
 double LiveHost::tempo() const { return impl_->now_tempo.load(std::memory_order_relaxed); }
 

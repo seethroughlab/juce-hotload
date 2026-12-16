@@ -27,7 +27,7 @@ canvas{display:block;width:100%;height:190px;background:var(--card);border:1px s
 dialog{border:2px solid var(--ink);border-radius:8px;width:min(560px,92vw);padding:18px}
 #found{max-height:50vh;overflow:auto;margin-top:10px;display:grid;gap:4px}#found button{text-align:left}
 </style></head><body>
-<header><h1 id="name">Waiting for the plugin</h1><span class="dim" id="info"></span><span id="bar"></span></header>
+<header><h1 id="name">Waiting for the plugin</h1><span class="dim" id="info"></span><span id="bar"></span><button id="save">Save that</button><button id="folder">Recordings</button></header>
 <section><h2>Chain</h2><div id="chain"></div></section>
 <section><h2>Notes going in</h2><canvas id="roll" aria-label="Notes of the last eight seconds"></canvas>
 <div class="bits"><span class="dim">MIDI devices</span><span id="devices" class="bits" style="margin:0"></span></div>
@@ -70,6 +70,7 @@ let front=0;async function pick(f){front=f;$('what').textContent=f?'Choose an in
 function found(){const q=$('q').value.toLowerCase();$('found').replaceChildren(...plugins.filter(p=>p.name.toLowerCase().includes(q)).map(p=>
  el('button',{onclick:()=>{cmd(front?'instrument '+p.path:`add ${(S.effects?.length||0)+1} ${p.path}`);$('pick').close()}},p.name+' ',el('small',{className:'dim',textContent:p.format}))))}
 $('q').oninput=()=>plugins&&found();$('close').onclick=()=>$('pick').close();
+$('save').title='Keeps the last five minutes of what you heard';$('save').onclick=()=>cmd('save');$('folder').onclick=()=>cmd('recordings');
 $('auto').onclick=()=>cmd('tempo auto');$('vary').onclick=()=>cmd('vary');$('silent').onclick=()=>cmd('groove none');
 $('bpm').onchange=e=>cmd('tempo '+e.target.value);
 let dk='';function devices(){const d=S.midi||[],k=JSON.stringify(d);if(k===dk)return;dk=k;

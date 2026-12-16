@@ -137,12 +137,18 @@ shutil.rmtree(work, ignore_errors=True)
 # Typed while it plays: the groove changes at a bar line, without a late block or an answer missed.
 p = subprocess.Popen([APP, "play", SYNTH, "--null-device", "--json", "--seconds", "9", "--pattern", "dense"],
                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+head = ""
+while '"event":"playing"' not in head:   # the first run of a new build can be slow to start
+    got = p.stdout.readline()
+    if not got:
+        break
+    head += got
 for wait, line in ((1.5, "]"), (2.5, "groove waltz"), (2.0, "tempo 180"), (0.2, "nonsense")):
     time.sleep(wait)
     p.stdin.write(line + "\n")
     p.stdin.flush()
 out, _ = p.communicate(timeout=30)
-ev = events(out)
+ev = events(head + out)
 asked = [x for x in ev if x.get("event") == "groove"]
 r = next((x for x in ev if x.get("event") == "summary"), {})
 check("typed commands are understood", [x.get("pattern") for x in asked] == ["sparse", "waltz", None]

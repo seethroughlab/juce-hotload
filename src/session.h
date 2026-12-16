@@ -61,6 +61,7 @@ struct SessionOptions {
     fs::path instrument;              // played into the plugin (an effect); empty: the remembered one, if any
     bool restore_chain = false;       // with no effects given: start with the remembered chain
     fs::path memory;                  // the file of remembered things (memory.h); empty: remember nothing
+    bool fresh = false;               // leave what is remembered of the plugin, the chain and the instrument aside
     std::string played;               // what `play` was given, recorded in that file
 };
 

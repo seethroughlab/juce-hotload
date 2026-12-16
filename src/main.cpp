@@ -44,6 +44,7 @@
 #include "memory.h"
 #include "groove_control.h"
 #include "grooves.h"
+#include "keep.h"
 #include "midi_file.h"
 #include "midi_in.h"
 #include "panel.h"
@@ -74,6 +75,7 @@ struct Options {
     bool vary = false;
     std::string instrument;   // --instrument: before the plugin, when it is an effect
     std::string midi_file;    // --midi
+    bool fresh = false;       // nothing remembered
     bool panel = true;        // the page that shows the chain
     int panel_port = 0;       // any free one
     int block = 256;
@@ -97,6 +99,7 @@ void usage() {
                  "    patterns: " << pattern_names() << "\n"
                  "    a page in your browser shows the chain and the notes (--no-panel: none; --panel-port N)\n"
                  "    --instrument NAME|PATH: an installed instrument played into your effect\n"
+                 "    --fresh: the plugin as it starts, without its settings or the chain from last time\n"
                  "    --midi FILE: plays a MIDI file, over and over\n"
                  "    --vary: a groove changes a little on each repeat, with fills\n"
                  "    inputs (for effects): silence, sine, noise, pulse\n"
@@ -130,6 +133,7 @@ bool parse(int argc, char** argv, Options* o) {
         else if (a == "--vary") o->vary = true;
         else if (a == "--instrument") { if (!next(&v)) return false; o->instrument = v; }
         else if (a == "--midi") { if (!next(&v)) return false; o->midi_file = v; }
+        else if (a == "--fresh") o->fresh = true;
         else if (a == "--no-panel") o->panel = false;
         else if (a == "--panel-port") { if (!next(&v)) return false; o->panel_port = std::atoi(v.c_str()); }
         else if (a == "--block") { if (!next(&v)) return false; o->block = std::clamp(std::atoi(v.c_str()), 16, kMaxFrames); }
@@ -379,9 +383,12 @@ bool pick_from_project(const Options& o, std::vector<Followed>* out) {
 }
 
 std::string g_said;   // the last thing said, for the page
+SessionLog g_log;
+double g_beat = -1;   // where the beat is, for the log
 
 void say(const Options& o, const json& event, const std::string& text) {
     if (!text.empty()) g_said = text;
+    g_log.line(text, g_beat);
     if (o.as_json) std::cout << event.dump() << std::endl;
     else std::cout << text << std::endl;
 }
@@ -461,13 +468,16 @@ int cmd_play(const Options& o) {
     }
     so.windows = o.windows;
     for (const auto& e : o.effects) so.effects.push_back(from_utf8(e));
-    so.restore_chain = o.effects.empty();
+    so.fresh = o.fresh;
+    so.restore_chain = o.effects.empty() && !o.fresh;
     so.memory = memory_file(o.dir);
     so.played = utf8(fs::absolute(o.dir));
 
     BuildCopies copies;
     std::unique_ptr<Session> session;
     std::signal(SIGINT, on_interrupt);
+    g_log.open(utf8(fs::weakly_canonical(fs::absolute(o.dir)).stem()));
+    g_log.line("juce-hotload plays " + so.played);
 
     auto tell = [&](const std::vector<Notice>& notices) {
         for (const auto& n : notices)
@@ -537,6 +547,24 @@ int cmd_play(const Options& o) {
         }
         say(o, ev, text);
     };
+    // Writes the last `seconds` heard, from its first sound, to "<plugin> <name>.wav". Returns its length; 0 (and why)
+    // when there is nothing.
+    const auto keep_audio = [&](double seconds, const std::string& name, fs::path* file, std::string* why) {
+        std::vector<float> x = session->host().heard(seconds);
+        const auto sounds = [](float v) { return std::fabs(v) > 1e-4f; };
+        const auto first = std::find_if(x.begin(), x.end(), sounds);
+        if (first == x.end()) {
+            *why = "Nothing has been heard yet";
+            return 0.0;
+        }
+        x.erase(x.begin(), first - (first - x.begin()) % 2);
+        std::string plugin = playing_info.value("name", std::string("Plugin"));
+        for (char& c : plugin)
+            if (static_cast<unsigned char>(c) < 32 || std::string("/\\<>:\"|?*").find(c) != std::string::npos) c = '_';
+        *file = recordings_folder() / from_utf8(plugin + " " + name + ".wav");
+        const int sr = session->host().sample_rate();
+        return write_wav24(*file, x, sr, why) ? double(x.size() / 2) / sr : 0.0;
+    };
     // The installed plugin meant by `name`; false (and told) when there is none, or several.
     auto installed = [&](const std::string& line, std::string name, const std::string& what, fs::path* out) {
         if (name.size() > 1 && (name.front() == '"' || name.front() == '\'') && name.back() == name.front())
@@ -604,6 +632,8 @@ int cmd_play(const Options& o) {
                 "move N M          effect N to place M",
                 "open N            effect N's window",
                 "w                 every window that is closed",
+                "save [MINUTES]    the last minutes of what you heard (5 unless you say fewer) as a WAV file",
+                "recordings        the folder they are in",
                 "quit (or q)       stop playing",
             };
             std::string text = "Commands (type one and Enter):";
@@ -612,6 +642,25 @@ int cmd_play(const Options& o) {
             return;
         }
         if (!session) return command_error(line, "nothing is playing yet");
+        if (cmd == "recordings") {
+            std::error_code ec;
+            fs::create_directories(recordings_folder(), ec);
+            say(o, {{"event", "recordings"}, {"folder", utf8(recordings_folder())}}, "Recordings are in " + utf8(recordings_folder()));
+            if (o.windows && !o.as_json) open_outside(utf8(recordings_folder()));
+            return;
+        }
+        if (cmd == "save") {
+            const double minutes = args.empty() ? LiveHost::kKeptSeconds / 60.0 : std::strtod(args[0].c_str(), nullptr);
+            if (!(minutes > 0)) return command_error(line, "Type save, or save and a number of minutes (at most 5)");
+            fs::path file;
+            std::string why;
+            const double seconds = keep_audio(minutes * 60, time_stamp(), &file, &why);
+            if (seconds <= 0) return command_error(line, why);
+            char length[32];
+            std::snprintf(length, sizeof length, "%d:%02d", int(seconds) / 60, int(seconds) % 60);
+            return say(o, {{"event", "saved"}, {"file", utf8(file)}, {"seconds", seconds}},
+                       "Saved the last " + std::string(length) + " as " + utf8(file));
+        }
         if (cmd == "midi") {
             if (args.size() == 1 && args[0] == "off") midi.none();
             else if (args.size() == 1 && args[0] == "all") midi.all();
@@ -860,6 +909,8 @@ int cmd_play(const Options& o) {
     auto last_answer = std::chrono::steady_clock::now();
     std::uint64_t last_current = 0;
     LiveStats s;
+    std::uint64_t late_logged = 0;
+    double late_at = -1;
     while (!g_interrupted && !quit) {
         if (o.panel) {
             // The page wants fresher news than the rest of this loop needs.
@@ -926,6 +977,16 @@ int cmd_play(const Options& o) {
         overall_peak = std::max(overall_peak, now_stats.peak);
         overall_worst = std::max(overall_worst, now_stats.worst_load);
         s = now_stats;
+        g_beat = session->host().beats();
+        if (s.late > late_logged && t - late_at >= 1.0) {
+            char text[96];
+            std::snprintf(text, sizeof text, "%llu late blocks (%llu in all); the slowest took %.0f%% of its time",
+                          static_cast<unsigned long long>(s.late - late_logged), static_cast<unsigned long long>(s.late),
+                          now_stats.worst_load * 100.0);
+            g_log.line(text, g_beat);
+            late_logged = s.late;
+            late_at = t;
+        }
         late_seen = s.late;
 
         // A live helper that has answered nothing in time for 3 s is stuck, or its plugin is far too slow.
@@ -970,6 +1031,21 @@ int cmd_play(const Options& o) {
     if (session) {
         session->stop();
         tell(session->take_notices());
+        // What was played last, kept without being asked: one file, replaced each time.
+        fs::path file;
+        std::string why;
+        if (s.blocks * std::uint64_t(lo.block) > 10u * std::uint64_t(session->host().sample_rate())) {
+            if (keep_audio(LiveHost::kKeptSeconds, "last session", &file, &why) > 0)
+                say(o, {{"event", "kept"}, {"file", utf8(file)}}, "The end of this session is kept as " + utf8(file));
+            else say(o, {{"event", "not_kept"}, {"error", why}}, "");
+        }
+    }
+    {
+        char text[128];
+        std::snprintf(text, sizeof text, "Ended: %llu blocks, %llu late, %d reloads, peak %.1f dB",
+                      static_cast<unsigned long long>(s.blocks), static_cast<unsigned long long>(s.late), reloads, db(overall_peak));
+        g_log.line(text);
+        if (!o.as_json && session) std::cout << "The log is " << utf8(g_log.file()) << std::endl;
     }
     if (o.as_json)
         std::cout << json{{"event", "summary"}, {"blocks", s.blocks}, {"late", s.late}, {"swaps", s.swaps}, {"pattern_changes", changes},

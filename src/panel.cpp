@@ -3,6 +3,7 @@
 #include <httplib.h>
 
 #include <cstdlib>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -10,7 +11,14 @@
 
 #ifdef _WIN32
 #include <shellapi.h>
+#else
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char** environ;
 #endif
+
+#include "discovery.h"
 
 namespace hotload {
 
@@ -80,13 +88,22 @@ void Panel::publish(std::string state) {
 
 std::string Panel::url() const { return "http://127.0.0.1:" + std::to_string(impl_->port) + "/"; }
 
-void Panel::open() const {
+void Panel::open() const { open_outside(url()); }
+
+void open_outside(const std::string& what) {
 #ifdef _WIN32
-    ShellExecuteA(nullptr, "open", url().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-#elif defined(__APPLE__)
-    (void)std::system(("/usr/bin/open " + url()).c_str());   // the address is ours: digits and dots
+    const std::wstring wide = from_utf8(what).wstring();
+    ShellExecuteW(nullptr, L"open", wide.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 #else
-    (void)std::system(("xdg-open " + url() + " >/dev/null 2>&1 &").c_str());
+#ifdef __APPLE__
+    const char* opener = "/usr/bin/open";
+#else
+    const char* opener = "xdg-open";
+#endif
+    // Not through a shell: a folder's name is only ever a name.
+    char* const args[] = {const_cast<char*>(opener), const_cast<char*>(what.c_str()), nullptr};
+    pid_t pid = 0;
+    if (posix_spawnp(&pid, opener, nullptr, nullptr, args, environ) == 0) std::thread([pid] { waitpid(pid, nullptr, 0); }).detach();
 #endif
 }
 

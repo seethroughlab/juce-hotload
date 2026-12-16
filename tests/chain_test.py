@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import wave
 
 APP, SYNTH, SYNTH2, GAIN = sys.argv[1:5]
 failures = 0
@@ -289,6 +290,36 @@ def near_all(values, want, tol=0.03):
 def chains(ev):
     return [[os.path.basename(x["path"]) for x in c["effects"]] for c in of(ev, "chain")]
 
+
+# The plugin's own settings are there the next time, unless it starts fresh. The gain is the plugin here: its state is
+# its gain, which this variable sets.
+forget()
+TONE = ["--input", "sine"]
+rc, r, err, ev = live([], *TONE, plugin=GAIN, env={"JHL_TEST_GAIN_START": "0.25"}, seconds=2)
+low = r.get("peak", 0)
+rc, r, err, ev = live([], *TONE, plugin=GAIN, seconds=2)
+check("the plugin's settings come back", low > 0 and abs(r.get("peak", 0) / low - 1) < 0.05
+      and len(of(ev, "settings_restored")) == 1, f"{low}, {r.get('peak')}")
+rc, r, err, ev = live([], *TONE, "--fresh", plugin=GAIN, seconds=2)
+check("--fresh starts without them", abs(r.get("peak", 0) / low - 2) < 0.1 and not of(ev, "settings_restored"), str(r))
+
+# What was heard can be saved, and there is a log.
+forget()
+rc, r, err, ev = live([(2.0, "save"), (2.2, "save 0.01"), (2.4, "save x"), (2.6, "groove waltz")], seconds=4)
+saved = of(ev, "saved")
+ok = len(saved) == 2 and 1.5 < saved[0]["seconds"] < 3.5 and 0.4 < saved[1]["seconds"] <= 0.61
+check("save writes what was heard", ok and len(of(ev, "command_error")) == 1, str(saved) + str(of(ev, "command_error")))
+if ok:
+    with wave.open(saved[0]["file"]) as w:
+        raw = w.readframes(w.getnframes())
+        loud = max(abs(int.from_bytes(raw[i:i + 3], "little", signed=True)) for i in range(0, len(raw), 3)) / 8388607
+        check("as a stereo WAV at full level", w.getnchannels() == 2 and w.getsampwidth() == 3
+              and abs(loud - min(1.0, base_peak)) < 0.05, str(loud))
+log = open(sorted(glob.glob(os.path.join(MEMORY, "logs", "*.log")))[-1]).read()
+check("the log tells what happened", all(x in log for x in ("Playing ", "Saved the last", "waltz", "Ended: ")), log[-400:])
+rc, r, err, ev = live([], seconds=11.5)
+check("the end of a longer session is kept by itself", len(of(ev, "kept")) == 1 and os.path.getsize(of(ev, "kept")[0]["file"]) > 1e6,
+      str(of(ev, "kept")))
 
 # An instrument before an effect under development: it plays into it, is remembered, and comes out again.
 forget()

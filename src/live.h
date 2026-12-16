@@ -111,6 +111,10 @@ public:
     };
     std::vector<PlayedNote> played() const;
     double beats() const;
+
+    // What has been heard: the last `seconds` (at most kKeptSeconds) as interleaved stereo. While it plays, or after.
+    static constexpr int kKeptSeconds = 300;
+    std::vector<float> heard(double seconds) const;
     double tempo() const;
 
     struct Impl;

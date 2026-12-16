@@ -7,6 +7,9 @@
 
 namespace hotload {
 
+// Opens a web address or a folder in whatever the user opens them with.
+void open_outside(const std::string& what);
+
 class Panel {
 public:
     Panel();

@@ -189,7 +189,7 @@ void Session::load_instrument() {
     const bool known = was.is_object() && !was.value("path", std::string()).empty();
     if (known) stash_.insert(stash_.begin(), was);
     const fs::path path = !so_.instrument.empty() ? so_.instrument
-                          : known ? from_utf8(was.value("path", std::string())) : fs::path();
+                          : known && !so_.fresh ? from_utf8(was.value("path", std::string())) : fs::path();
     if (path.empty()) return;
     auto e = std::make_unique<Effect>();
     std::string error, state;
@@ -221,7 +221,28 @@ LoadReport Session::start(const fs::path& bundle) {
     LoadReport rep;
     const auto t0 = std::chrono::steady_clock::now();
     auto r = launch(bundle, true, &rep.error);
-    if (!r || !attach(*r, &rep.error)) return rep;
+    if (!r) return rep;
+    // The plugin's settings as they were left, if it is still the same plugin.
+    const json was = !so_.fresh && memory_.contains("plugin") ? memory_["plugin"] : json();
+    const std::string saved = was.is_object() ? was.value("state", std::string()) : std::string();
+    std::string restored = "fresh";
+    if (!saved.empty() && was.value("id", std::string()) == r->info.value("id", std::string())) {
+        auto loaded = r->helper->call({{"cmd", "load_state"}, {"state", saved}}, 30000);
+        if (loaded && loaded->value("ok", false)) {
+            restored = "restored";
+            notice({{"event", "settings_restored"}}, "Its settings are as you left them last time (--fresh starts without them).");
+        } else {
+            restored = "not restored: " + error_of(loaded, "the plugin refused it");
+            notice({{"event", "settings_failed"}, {"error", restored}},
+                   "Its settings from last time were " + restored + ". Starting without them.");
+            if (!r->helper->running()) {   // they crash this build: never mind them
+                r->helper->stop();
+                r = launch(bundle, true, &rep.error);
+                if (!r) return rep;
+            }
+        }
+    }
+    if (!attach(*r, &rep.error)) return rep;
     const bool instrument = r->info.value("instrument", false);
     stash_ = memory_.contains("effects") && memory_["effects"].is_array() ? memory_["effects"] : json::array();
     if (r->info.value("inputs", 0) > 0 && !instrument) load_instrument();
@@ -248,7 +269,7 @@ LoadReport Session::start(const fs::path& bundle) {
     started_ = true;
     rep.ok = true;
     rep.info = current_->info;
-    rep.state = "fresh";
+    rep.state = restored;
     rep.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     save_state();
     const auto now = std::chrono::steady_clock::now();
@@ -430,6 +451,8 @@ void Session::remember() {
     m["version"] = 2;
     m["played"] = so_.played;
     m["window"] = plugin_frame_;
+    if (!last_state_.empty()) m["plugin"] = {{"id", last_state_id_}, {"state", last_state_}};
+    else if (memory_.contains("plugin")) m["plugin"] = memory_["plugin"];
     if (instrument_)
         m["instrument"] = {{"path", path_key(instrument_->path)}, {"id", instrument_->id}, {"name", instrument_->name},
                            {"state", instrument_->state}, {"window", instrument_->frame}};
@@ -546,6 +569,7 @@ void Session::stop() {
             auto f = e.run->helper->call({{"cmd", "window_frame"}}, 2000);
             if (f && f->value("open", false) && is_frame((*f)["frame"])) e.frame = (*f)["frame"];
         }
+        if (current_ && current_->helper->running()) save_state();
         save_effect_states();
         remember();
         host_.stop();
