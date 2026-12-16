@@ -1,8 +1,14 @@
 #include "session.h"
 
+#include <algorithm>
+#include <optional>
+#include <string>
+#include <system_error>
 #include <thread>
+#include <utility>
 
 #include "discovery.h"
+#include "memory.h"
 
 namespace hotload {
 
@@ -15,22 +21,52 @@ std::string error_of(const std::optional<json>& r, const char* fallback) {
     return r->value("error", std::string(fallback));
 }
 
+bool is_frame(const json& f) { return f.is_object() && f.value("w", 0) > 0 && f.value("h", 0) > 0; }
+
+// An effect's path as it is remembered: absolute, with forward slashes.
+std::string path_key(const fs::path& p) {
+    std::error_code ec;
+    fs::path abs = fs::weakly_canonical(fs::absolute(p, ec), ec);
+    if (abs.empty()) abs = p;
+    std::string s = utf8(abs.generic_u8string());
+    while (s.size() > 1 && s.back() == '/') s.pop_back();
+    return s;
+}
+
+std::string name_of(const json& info, const char* fallback) {
+    const std::string n = info.value("name", std::string());
+    return n.empty() ? std::string(fallback) : n;
+}
+
 }   // namespace
 
-Session::Session(LiveOptions options, BuildCopies* copies) : options_(std::move(options)), copies_(copies) {}
+Session::Session(LiveOptions options, BuildCopies* copies, SessionOptions so)
+    : options_(std::move(options)), copies_(copies), so_(std::move(so)) {
+    memory_ = so_.memory.empty() ? json::object() : read_memory(so_.memory);
+    if (memory_.contains("window") && is_frame(memory_["window"])) plugin_frame_ = memory_["window"];
+}
 
 Session::~Session() { stop(); }
 
-std::unique_ptr<Running> Session::launch(const fs::path& bundle, std::string* error) {
+void Session::notice(json event, std::string text) { notices_.push_back({std::move(event), std::move(text)}); }
+
+std::vector<Notice> Session::take_notices() {
+    std::vector<Notice> out;
+    out.swap(notices_);
+    return out;
+}
+
+std::unique_ptr<Running> Session::launch(const fs::path& bundle, bool copy, std::string* error) {
     auto r = std::make_unique<Running>();
     r->source = bundle;
-    r->copy = copies_->copy(bundle, error);
+    r->copy = copy ? copies_->copy(bundle, error) : bundle;
     if (r->copy.empty()) return nullptr;
     r->helper = std::make_unique<HelperProcess>();
     if (!r->helper->start(helper_path(), error)) return nullptr;
     auto loaded = r->helper->call({{"cmd", "load"}, {"path", utf8(r->copy)}}, 60000);
     if (!loaded || !loaded->value("ok", false)) {
         *error = "the plugin did not load: " + error_of(loaded, "unknown error");
+        r->helper->stop();
         return nullptr;
     }
     r->info = (*loaded)["info"];
@@ -50,24 +86,160 @@ bool Session::attach(Running& r, std::string* error) {
     return true;
 }
 
+// Each effect in its own helper, given its state from last time, attached. One that fails is reported and left
+// out of the chain.
+void Session::load_effects() {
+    const json remembered = memory_.contains("effects") && memory_["effects"].is_array() ? memory_["effects"]
+                                                                                       : json::array();
+    memory_used_.assign(remembered.size(), false);
+    for (std::size_t i = 0; i < so_.effects.size(); ++i) {
+        Effect e;
+        e.path = so_.effects[i];
+        const std::string label = "Effect " + std::to_string(i + 1) + " (" + utf8(e.path.filename()) + ")";
+        std::string error;
+        if (i >= static_cast<std::size_t>(kMaxEffects)) error = "at most " + std::to_string(kMaxEffects) + " effects";
+        else e.run = launch(e.path, false, &error);
+        if (e.run) {
+            e.id = e.run->info.value("id", std::string());
+            e.name = name_of(e.run->info, "the effect");
+            if (e.run->info.value("inputs", 0) == 0) {
+                error = e.name + " has no audio input, so it is not an effect";
+                e.run->helper->stop();
+                e.run.reset();
+            }
+        }
+        // Its state and window from last time: the first remembered entry with its path and ID.
+        std::string state = "fresh";
+        if (e.run) {
+            const std::string key = path_key(e.path);
+            for (std::size_t m = 0; m < remembered.size(); ++m) {
+                const json& r = remembered[m];
+                if (memory_used_[m] || !r.is_object() || r.value("path", std::string()) != key ||
+                    r.value("id", std::string()) != e.id)
+                    continue;
+                memory_used_[m] = true;
+                if (r.contains("window") && is_frame(r["window"])) e.frame = r["window"];
+                const std::string saved = r.value("state", std::string());
+                if (!saved.empty()) {
+                    auto loaded = e.run->helper->call({{"cmd", "load_state"}, {"state", saved}}, 30000);
+                    if (loaded && loaded->value("ok", false)) {
+                        state = "restored";
+                        e.state = saved;
+                    } else {
+                        state = "not restored: " + error_of(loaded, "the plugin refused it");
+                        e.state = saved;   // kept, so a refusal this time does not lose it
+                    }
+                }
+                break;
+            }
+            if (!attach(*e.run, &error)) {
+                e.run->helper->stop();
+                e.run.reset();
+            }
+        }
+        if (!e.run) {
+            notice({{"event", "effect_failed"}, {"index", i + 1}, {"path", utf8(e.path)}, {"error", error}},
+                   label + " did not load (" + error + "); playing without it.");
+        } else {
+            std::string text = "Then effect " + std::to_string(i + 1) + ": " + e.name;
+            if (!e.run->info.value("version", std::string()).empty())
+                text += " " + e.run->info.value("version", std::string());
+            if (state == "restored") text += ", its settings from last time restored";
+            else if (state != "fresh") text += ", its settings from last time " + state;
+            notice({{"event", "effect"}, {"index", i + 1}, {"path", utf8(e.path)}, {"info", e.run->info},
+                    {"state", state}},
+                   text + ".");
+        }
+        effects_.push_back(std::move(e));
+    }
+}
+
 LoadReport Session::start(const fs::path& bundle) {
     LoadReport rep;
     const auto t0 = std::chrono::steady_clock::now();
-    auto r = launch(bundle, &rep.error);
+    auto r = launch(bundle, true, &rep.error);
     if (!r || !attach(*r, &rep.error)) return rep;
     const bool instrument = r->info.value("instrument", false);
     if (!options_.pattern_set) make_pattern(instrument ? "chord" : "none", &options_.pattern);
     if (!options_.source_set) options_.source = instrument ? Source::Silence : Source::Pulse;
+    load_effects();
+    std::vector<LiveTarget> chain;
+    for (auto& e : effects_) {
+        if (!e.run) continue;
+        e.slot = static_cast<int>(chain.size());
+        chain.push_back({e.run->audio.get(), e.run->info.value("inputs", 2), e.run->info.value("outputs", 2)});
+    }
     LiveTarget t{r->audio.get(), r->info.value("inputs", 0), r->info.value("outputs", 2)};
-    if (!host_.start(options_, t, &rep.error)) return rep;
+    current_ = std::move(r);
+    if (!host_.start(options_, t, chain, &rep.error)) return rep;
     started_ = true;
     rep.ok = true;
-    rep.info = r->info;
+    rep.info = current_->info;
     rep.state = "fresh";
     rep.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    current_ = std::move(r);
     save_state();
+    const auto now = std::chrono::steady_clock::now();
+    for (auto& e : effects_) e.last_answer = now;
+    last_remember_ = now;
+    if (so_.windows) {
+        // The effects' windows first, then the plugin's on top.
+        for (std::size_t i = 0; i < effects_.size(); ++i)
+            if (effects_[i].run) open_effect_window(effects_[i], i);
+        open_plugin_window(*current_, true);
+    }
     return rep;
+}
+
+void Session::open_plugin_window(Running& r, bool activate) {
+    json req = {{"cmd", "open_window"},
+                {"title", name_of(r.info, "Plugin") + " - juce-hotload"},
+                {"activate", activate}};
+    if (is_frame(plugin_frame_)) req["frame"] = plugin_frame_;
+    auto rep = r.helper->call(req, 15000);
+    if (rep && rep->value("ok", false)) {
+        plugin_frame_ = (*rep)["frame"];
+        plugin_window_open_ = true;
+        last_window_error_.clear();
+        notice({{"event", "window"}, {"of", "plugin"}, {"frame", plugin_frame_},
+                {"resizable", rep->value("resizable", false)}},
+               "");
+        return;
+    }
+    plugin_window_open_ = false;
+    const std::string error = error_of(rep, "unknown error");
+    if (error == last_window_error_) return;   // said once is enough, not at every build
+    last_window_error_ = error;
+    notice({{"event", "no_window"}, {"of", "plugin"}, {"error", error}}, "No window for the plugin: " + error + ".");
+}
+
+void Session::open_effect_window(Effect& e, std::size_t index) {
+    if (!e.run || e.bypassed || e.window_open) return;
+    json req = {{"cmd", "open_window"},
+                {"title", e.name + " (effect " + std::to_string(index + 1) + ") - juce-hotload"},
+                {"activate", false},
+                {"cascade", index + 1}};
+    if (is_frame(e.frame)) req["frame"] = e.frame;
+    auto rep = e.run->helper->call(req, 15000);
+    if (rep && rep->value("ok", false)) {
+        e.frame = (*rep)["frame"];
+        e.window_open = true;
+        notice({{"event", "window"}, {"of", "effect"}, {"index", index + 1}, {"frame", e.frame},
+                {"resizable", rep->value("resizable", false)}},
+               "");
+    } else {
+        const std::string error = error_of(rep, "unknown error");
+        notice({{"event", "no_window"}, {"of", "effect"}, {"index", index + 1}, {"error", error}},
+               "No window for effect " + std::to_string(index + 1) + " (" + e.name + "): " + error + ".");
+    }
+}
+
+void Session::open_windows() {
+    if (!started_) return;
+    for (std::size_t i = 0; i < effects_.size(); ++i) open_effect_window(effects_[i], i);
+    if (current_ && !current_->crashed && current_->helper->running() && !plugin_window_open_) {
+        last_window_error_.clear();
+        open_plugin_window(*current_, true);
+    }
 }
 
 LoadReport Session::reload(const fs::path& bundle) {
@@ -83,12 +255,13 @@ LoadReport Session::reload(const fs::path& bundle) {
         return rep;
     }
     const auto t0 = std::chrono::steady_clock::now();
-    auto r = launch(bundle, &rep.error);
+    auto r = launch(bundle, true, &rep.error);
     if (!r) return rep;
     rep.info = r->info;
 
     // The state: from the build playing now if it is alive, else the last one saved from it.
-    if (current_ && !current_->crashed && current_->helper->running()) save_state();
+    const bool old_alive = current_ && !current_->crashed && current_->helper->running();
+    if (old_alive) save_state();
     const std::string id = r->info.value("id", std::string());
     if (last_state_.empty()) {
         rep.state = "fresh";
@@ -112,6 +285,20 @@ LoadReport Session::reload(const fs::path& bundle) {
     }
     rep.ok = true;
     rep.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    // The new build's window where the old one is (or was), then the old one closed.
+    if (so_.windows) {
+        handle_events();
+        bool activate = false;
+        if (old_alive) {
+            auto f = current_->helper->call({{"cmd", "window_frame"}}, 2000);
+            if (f && f->value("ok", false) && f->value("open", false) && is_frame((*f)["frame"])) {
+                plugin_frame_ = (*f)["frame"];
+                activate = f->value("focused", false);
+            }
+        }
+        open_plugin_window(*r, activate);
+        if (old_alive) current_->helper->call({{"cmd", "close_window"}}, 2000);
+    }
     if (current_) retiring_.push_back(std::move(current_));
     current_ = std::move(r);
     return rep;
@@ -127,8 +314,67 @@ void Session::save_state() {
     last_save_ = std::chrono::steady_clock::now();
 }
 
-std::string Session::tick() {
-    std::string said;
+// Windows the user closed.
+void Session::handle_events() {
+    if (current_ && current_->helper) {
+        for (const auto& ev : current_->helper->take_events()) {
+            if (ev.value("event", std::string()) != "window_closed") continue;
+            if (is_frame(ev["frame"])) plugin_frame_ = ev["frame"];
+            plugin_window_open_ = false;
+            notice({{"event", "window_closed"}, {"of", "plugin"}, {"frame", plugin_frame_}},
+                   "The plugin's window was closed; it plays on. Type w and Enter to open the windows again.");
+        }
+    }
+    for (std::size_t i = 0; i < effects_.size(); ++i) {
+        Effect& e = effects_[i];
+        if (!e.run) continue;
+        for (const auto& ev : e.run->helper->take_events()) {
+            if (ev.value("event", std::string()) != "window_closed") continue;
+            if (is_frame(ev["frame"])) e.frame = ev["frame"];
+            e.window_open = false;
+            notice({{"event", "window_closed"}, {"of", "effect"}, {"index", i + 1}, {"frame", e.frame}},
+                   "Effect " + std::to_string(i + 1) + "'s window was closed; it plays on.");
+        }
+    }
+}
+
+void Session::save_effect_states() {
+    for (auto& e : effects_) {
+        if (!e.run || e.bypassed || !e.run->helper->running()) continue;
+        auto r = e.run->helper->call({{"cmd", "save_state"}}, 5000);
+        if (r && r->value("ok", false)) e.state = r->value("state", std::string());
+    }
+}
+
+// Writes what is to be remembered: the plugin's window, and each effect's state and window. Remembered effects
+// not loaded this time (one that failed, or left out of the chain) are kept, up to a limit.
+void Session::remember() {
+    if (so_.memory.empty() || !started_) return;
+    json m = json::object();
+    m["version"] = 1;
+    m["played"] = so_.played;
+    m["window"] = plugin_frame_;
+    json list = json::array();
+    for (const auto& e : effects_) {
+        if (e.id.empty()) continue;
+        list.push_back({{"path", path_key(e.path)}, {"id", e.id}, {"name", e.name}, {"state", e.state},
+                        {"window", e.frame}});
+    }
+    if (memory_.contains("effects") && memory_["effects"].is_array()) {
+        const json& old = memory_["effects"];
+        for (std::size_t i = 0; i < old.size() && list.size() < 32; ++i)
+            if (i >= memory_used_.size() || !memory_used_[i]) list.push_back(old[i]);
+    }
+    m["effects"] = list;
+    if (!write_memory(so_.memory, m) && !memory_write_failed_) {
+        memory_write_failed_ = true;
+        notice({{"event", "memory_failed"}, {"file", utf8(so_.memory)}},
+               "Could not write " + utf8(so_.memory) + "; the effects' settings will not be remembered.");
+    }
+}
+
+void Session::tick() {
+    handle_events();
     // A helper the audio thread has let go of: stop it.
     const LiveTarget gone = host_.take_retired();
     if (gone.audio) {
@@ -149,18 +395,69 @@ std::string Session::tick() {
     }
     if (current_ && !current_->crashed && !current_->helper->running()) {
         current_->crashed = true;
-        said = "The plugin's process stopped (a crash?). Playing silence until the next build; its state from "
-               "before the crash will be carried over.";
+        plugin_window_open_ = false;
+        notice({{"event", "crashed"}},
+               "The plugin's process stopped (a crash?). Playing silence until the next build; its state from "
+               "before the crash will be carried over.");
     }
     // Every few seconds, so a crash costs at most that much of the plugin's settings.
-    if (current_ && !current_->crashed && !host_.swapping() &&
-        std::chrono::steady_clock::now() - last_save_ > std::chrono::seconds(3))
+    const auto now = std::chrono::steady_clock::now();
+    if (current_ && !current_->crashed && !host_.swapping() && now - last_save_ > std::chrono::seconds(3))
         save_state();
-    return said;
+
+    // Effects: one that crashed, or has answered nothing for 3 s, is bypassed. (One that hangs holds up those
+    // after it, so only the first is blamed at a time.)
+    if (started_) {
+        for (std::size_t i = 0; i < effects_.size(); ++i) {
+            Effect& e = effects_[i];
+            if (!e.run || e.bypassed) continue;
+            const std::string label = "Effect " + std::to_string(i + 1) + " (" + e.name + ")";
+            if (!e.run->helper->running()) {
+                host_.bypass_effect(e.slot);
+                e.bypassed = true;
+                e.window_open = false;
+                notice({{"event", "effect_crashed"}, {"index", i + 1}},
+                       label + " stopped (a crash?); it is bypassed. Its settings from before are kept.");
+                continue;
+            }
+            const std::uint64_t a = host_.effect_answered(e.slot);
+            if (a != e.answered) {
+                e.answered = a;
+                e.last_answer = now;
+            } else if (now - e.last_answer > std::chrono::seconds(3)) {
+                host_.bypass_effect(e.slot);
+                e.bypassed = true;
+                notice({{"event", "effect_hung"}, {"index", i + 1}},
+                       label + " has not answered in time for 3 s; it is bypassed.");
+                for (std::size_t k = i + 1; k < effects_.size(); ++k) effects_[k].last_answer = now;
+                break;
+            }
+        }
+        if (now - last_remember_ > std::chrono::seconds(10)) {
+            last_remember_ = now;
+            save_effect_states();
+            remember();
+        }
+    }
 }
 
 void Session::stop() {
-    if (started_) host_.stop();
+    if (started_) {
+        // Remember where the windows are and the effects' settings, before anything goes.
+        handle_events();
+        if (current_ && !current_->crashed && current_->helper->running()) {
+            auto f = current_->helper->call({{"cmd", "window_frame"}}, 2000);
+            if (f && f->value("open", false) && is_frame((*f)["frame"])) plugin_frame_ = (*f)["frame"];
+        }
+        for (auto& e : effects_) {
+            if (!e.run || e.bypassed || !e.run->helper->running()) continue;
+            auto f = e.run->helper->call({{"cmd", "window_frame"}}, 2000);
+            if (f && f->value("open", false) && is_frame((*f)["frame"])) e.frame = (*f)["frame"];
+        }
+        save_effect_states();
+        remember();
+        host_.stop();
+    }
     started_ = false;
     auto finish = [](Running& r) {
         if (r.audio) {
@@ -176,6 +473,9 @@ void Session::stop() {
     retiring_.clear();
     if (current_) finish(*current_);
     current_.reset();
+    for (auto& e : effects_)
+        if (e.run) finish(*e.run);
+    effects_.clear();
 }
 
 }   // namespace hotload

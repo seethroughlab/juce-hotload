@@ -4,6 +4,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <string>
+#include <vector>
 
 #include "miniaudio.h"
 
@@ -81,6 +83,8 @@ struct LiveHost::Impl {
 
     // Audio thread state.
     Slot cur, next;
+    Slot fx[kMaxEffects];
+    int num_fx = 0;
     std::int64_t sample_pos = 0;
     std::uint32_t noise = 12345;
     ScheduledEvent scratch[kMaxEvents];
@@ -97,6 +101,8 @@ struct LiveHost::Impl {
     std::atomic<bool> in_swap{false};
 
     std::atomic<std::uint64_t> blocks{0}, late{0}, swaps{0}, worst_load{0}, peak{0}, current_blocks{0};
+    std::atomic<bool> fx_bypass[kMaxEffects] = {};
+    std::atomic<std::uint64_t> fx_answered[kMaxEffects] = {};
 
     static void callback(ma_device* d, void* out, const void*, ma_uint32 frames) {
         static_cast<Impl*>(d->pUserData)->process(static_cast<float*>(out), static_cast<int>(frames));
@@ -119,9 +125,10 @@ struct LiveHost::Impl {
         return 0.0f;
     }
 
-    // Writes this block to a slot and rings its helper. Returns false (keeping the events) when the helper is still
+    // Writes this block to a slot and rings its helper. `in` holds `in_count` channels; the helper's inputs take
+    // them in turn (a mono source fills every input). Returns false (keeping the events) when the helper is still
     // busy with an earlier block that missed its deadline.
-    bool send(Slot& s, const ScheduledEvent* ev, int ne, int n, double beat0, const float* input) {
+    bool send(Slot& s, const ScheduledEvent* ev, int ne, int n, double beat0, const float* const* in, int in_count) {
         ShmBlock* b = s.t.audio->block();
         if (b->done.load(std::memory_order_acquire) != s.sent) {
             for (int i = 0; i < ne; ++i)
@@ -142,7 +149,10 @@ struct LiveHost::Impl {
         b->sample_pos = sample_pos;
         b->inputs = static_cast<std::uint32_t>(s.t.inputs);
         b->outputs = static_cast<std::uint32_t>(s.t.outputs);
-        for (int c = 0; c < s.t.inputs && c < kMaxChannels; ++c) std::memcpy(b->in[c], input, sizeof(float) * size_t(n));
+        for (int c = 0; c < s.t.inputs && c < kMaxChannels; ++c) {
+            if (in_count > 0) std::memcpy(b->in[c], in[std::min(c, in_count - 1)], sizeof(float) * size_t(n));
+            else std::fill(b->in[c], b->in[c] + n, 0.0f);
+        }
         s.sent = s.sent + 1;
         b->request.store(s.sent, std::memory_order_release);
         s.t.audio->ring_helper();
@@ -150,8 +160,9 @@ struct LiveHost::Impl {
         return true;
     }
 
-    // Waits for a slot's answer until `until`. Returns true with the output ready to read.
-    bool receive(Slot& s, std::chrono::steady_clock::time_point until, int n) {
+    // Waits for a slot's answer until `until`. Returns true with the output ready to read, and how long the plugin
+    // took in `ns`.
+    bool receive(Slot& s, std::chrono::steady_clock::time_point until, std::uint64_t* ns) {
         if (!s.waiting) return false;
         s.waiting = false;
         ShmBlock* b = s.t.audio->block();
@@ -163,7 +174,7 @@ struct LiveHost::Impl {
                   std::chrono::duration_cast<std::chrono::nanoseconds>(left).count())) &&
               b->done.load(std::memory_order_acquire) == s.sent))
             return false;
-        store_max(worst_load, double(b->process_ns) * 1e-9 / (double(n) / sr));
+        *ns = b->process_ns;
         return true;
     }
 
@@ -208,6 +219,7 @@ struct LiveHost::Impl {
         const double frames_per_beat = sr * 60.0 / o.tempo;
         double out_peak = 0;
         float input[kMaxFrames];
+        float mix[2][kMaxFrames];
 
         for (int at = 0; at < frames;) {
             const int n = std::min(o.block, frames - at);
@@ -215,19 +227,16 @@ struct LiveHost::Impl {
             const int ne = schedule(o.pattern, sample_pos, n, sr, o.tempo, scratch, kMaxEvents);
             for (int i = 0; i < ne; ++i) held_velocity[scratch[i].key & 127] = scratch[i].on ? scratch[i].velocity : 0.0f;
             for (int i = 0; i < n; ++i) input[i] = input_sample(sample_pos + i);
+            const float* source[1] = {input};
 
-            const bool sent_cur = cur.active() && send(cur, scratch, ne, n, beat0, input);
-            const bool sent_next = next.active() && send(next, scratch, ne, n, beat0, input);
-            const bool got_cur = sent_cur && receive(cur, until, n);
-            const bool got_next = sent_next && receive(next, until, n);
+            const bool sent_cur = cur.active() && send(cur, scratch, ne, n, beat0, source, 1);
+            const bool sent_next = next.active() && send(next, scratch, ne, n, beat0, source, 1);
+            std::uint64_t ns_cur = 0, ns_next = 0;
+            const bool got_cur = sent_cur && receive(cur, until, &ns_cur);
+            const bool got_next = sent_next && receive(next, until, &ns_next);
             // The block counts as late when the helper that is heard did not answer.
             const bool heard = next.active() ? (got_cur || got_next) : got_cur;
-            if (heard) {
-                blocks.fetch_add(1, std::memory_order_relaxed);
-                if (got_cur && !next.active()) current_blocks.store(++cur_blocks, std::memory_order_relaxed);
-            } else if (cur.active() || next.active()) {
-                late.fetch_add(1, std::memory_order_relaxed);
-            }
+            if (heard && got_cur && !next.active()) current_blocks.store(++cur_blocks, std::memory_order_relaxed);
 
             for (int i = 0; i < n; ++i) {
                 float l = 0, r = 0;
@@ -244,6 +253,37 @@ struct LiveHost::Impl {
                 } else if (got_cur) {
                     read_stereo(cur, i, &l, &r);
                 }
+                mix[0][i] = l;
+                mix[1][i] = r;
+            }
+
+            // The effects, in turn, within the same deadline. They are fed even when the plugin was late (with
+            // silence), so their time runs on; a late effect silences the block.
+            bool chain_ok = true;
+            std::uint64_t chain_ns = 0;
+            for (int e = 0; e < num_fx && chain_ok; ++e) {
+                if (fx_bypass[e].load(std::memory_order_acquire)) continue;
+                Slot& s = fx[e];
+                const float* stereo[2] = {mix[0], mix[1]};
+                std::uint64_t ns = 0;
+                if (!send(s, nullptr, 0, n, beat0, stereo, 2) || !receive(s, until, &ns)) {
+                    chain_ok = false;
+                    break;
+                }
+                fx_answered[e].fetch_add(1, std::memory_order_relaxed);
+                chain_ns += ns;
+                for (int i = 0; i < n; ++i) read_stereo(s, i, &mix[0][i], &mix[1][i]);
+            }
+
+            const bool on_time = heard && chain_ok;
+            if (on_time) {
+                blocks.fetch_add(1, std::memory_order_relaxed);
+                store_max(worst_load, double(std::max(ns_cur, ns_next) + chain_ns) * 1e-9 / (double(n) / sr));
+            } else if (cur.active() || next.active()) {
+                late.fetch_add(1, std::memory_order_relaxed);
+            }
+            for (int i = 0; i < n; ++i) {
+                const float l = on_time ? mix[0][i] : 0.0f, r = on_time ? mix[1][i] : 0.0f;
                 out[(at + i) * 2] = l;
                 out[(at + i) * 2 + 1] = r;
                 out_peak = std::max(out_peak, double(std::max(std::fabs(l), std::fabs(r))));
@@ -265,13 +305,24 @@ struct LiveHost::Impl {
 LiveHost::LiveHost() : impl_(std::make_unique<Impl>()) {}
 LiveHost::~LiveHost() { stop(); }
 
-bool LiveHost::start(const LiveOptions& o, LiveTarget first, std::string* error) {
+bool LiveHost::start(const LiveOptions& o, LiveTarget first, const std::vector<LiveTarget>& chain,
+                     std::string* error) {
     stop();
     auto& m = *impl_;
     m.o = o;
     m.o.block = std::clamp(o.block, 16, kMaxFrames);
     m.cur.reset(first);
     m.next.reset({});
+    if (chain.size() > static_cast<size_t>(kMaxEffects)) {
+        *error = "at most " + std::to_string(kMaxEffects) + " effects";
+        return false;
+    }
+    m.num_fx = static_cast<int>(chain.size());
+    for (int e = 0; e < kMaxEffects; ++e) {
+        m.fx[e].reset(e < m.num_fx ? chain[static_cast<size_t>(e)] : LiveTarget{});
+        m.fx_bypass[e].store(false);
+        m.fx_answered[e].store(0);
+    }
 
     ma_backend null_backend[] = {ma_backend_null};
     if (ma_context_init(o.null_device ? null_backend : nullptr, o.null_device ? 1 : 0, nullptr, &m.context) !=
@@ -326,6 +377,14 @@ LiveTarget LiveHost::take_retired() {
     m.retired = {};
     m.retired_ready.store(false, std::memory_order_release);
     return r;
+}
+
+void LiveHost::bypass_effect(int i) {
+    if (i >= 0 && i < kMaxEffects) impl_->fx_bypass[i].store(true, std::memory_order_release);
+}
+
+std::uint64_t LiveHost::effect_answered(int i) const {
+    return (i >= 0 && i < kMaxEffects) ? impl_->fx_answered[i].load(std::memory_order_relaxed) : 0;
 }
 
 bool LiveHost::swapping() const { return impl_->in_swap.load(std::memory_order_acquire); }

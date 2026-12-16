@@ -13,6 +13,8 @@
 
 #include "pluginterfaces/base/ibstream.h"
 #include "pluginterfaces/base/ipluginbase.h"
+#include "pluginterfaces/gui/iplugview.h"
+#include "pluginterfaces/gui/iplugviewcontentscalesupport.h"
 #include "pluginterfaces/vst/ivstattributes.h"
 #include "pluginterfaces/vst/ivstaudioprocessor.h"
 #include "pluginterfaces/vst/ivstcomponent.h"
@@ -324,6 +326,30 @@ private:
     std::vector<std::pair<ParamID, ParamValue>> pending_;
 };
 
+// The kind of view an editor goes in, here.
+#if defined(__APPLE__)
+const FIDString kPlatform = kPlatformTypeNSView;
+#elif defined(_WIN32)
+const FIDString kPlatform = kPlatformTypeHWND;
+#else
+const FIDString kPlatform = kPlatformTypeX11EmbedWindowID;
+#endif
+
+// The window an editor is in, as the editor sees it: it asks here to be resized.
+class PlugFrame : public HostObject<IPlugFrame> {
+public:
+    tresult PLUGIN_API queryInterface(const TUID want, void** obj) override {
+        return offer<IPlugFrame>(want, obj) ? kResultOk : (*obj = nullptr, kNoInterface);
+    }
+    tresult PLUGIN_API resizeView(IPlugView* view, ViewRect* r) override {
+        if (!view || !r || !listener) return kInvalidArgument;
+        if (!listener->editor_wants_size(r->getWidth(), r->getHeight())) return kResultFalse;
+        view->onSize(r);   // the host confirms the new size to the view
+        return kResultTrue;
+    }
+    EditorListener* listener = nullptr;
+};
+
 // --- the plugin ---------------------------------------------------------------------------------------------------
 
 template <class T>
@@ -353,6 +379,7 @@ bool query(From* from, Ref<T>* to) {
 class Vst3Plugin final : public Plugin {
 public:
     ~Vst3Plugin() override {
+        editor_destroy();
         deactivate();
         if (component_ && controller_ && !single_) {
             Ref<IConnectionPoint> a, b;
@@ -622,6 +649,92 @@ public:
         return ok;
     }
 
+    // --- the editor ---
+
+    bool has_editor() override { return static_cast<bool>(controller_); }
+
+    bool editor_create(EditorListener* listener, double scale, int* w, int* h, bool* resizable,
+                       std::string* error) override {
+        auto fail = [&](const std::string& e) {
+            editor_destroy();
+            if (error) *error = e;
+            return false;
+        };
+        editor_destroy();
+        if (!controller_) return fail("the plugin has no edit controller, so no editor");
+        view_.p = controller_->createView(ViewType::kEditor);
+        if (!view_) return fail("the plugin has no editor");
+        if (view_->isPlatformTypeSupported(kPlatform) != kResultTrue)
+            return fail(std::string("the plugin's editor does not support ") + kPlatform);
+        frame_ = new PlugFrame;
+        frame_->listener = listener;
+        view_->setFrame(frame_);
+#if defined(_WIN32)
+        if (Ref<IPlugViewContentScaleSupport> s; query(view_.p, &s))
+            s->setContentScaleFactor(static_cast<IPlugViewContentScaleSupport::ScaleFactor>(scale));
+#else
+        (void)scale;
+#endif
+        ViewRect r{};
+        if (view_->getSize(&r) == kResultTrue && r.getWidth() > 0 && r.getHeight() > 0) {
+            *w = r.getWidth();
+            *h = r.getHeight();
+        } else {
+            *w = 400;
+            *h = 300;
+        }
+        *resizable = view_->canResize() == kResultTrue;
+        return true;
+    }
+
+    bool editor_attach(void* parent, std::string* error) override {
+        if (!view_) return false;
+        if (view_->attached(parent, kPlatform) != kResultTrue) {
+            if (error) *error = "the plugin's editor would not open in the window";
+            return false;
+        }
+        view_attached_ = true;
+        return true;
+    }
+
+    void editor_constrain(int* w, int* h) override {
+        if (!view_) return;
+        ViewRect r{0, 0, *w, *h};
+        if (view_->checkSizeConstraint(&r) == kResultTrue) {
+            *w = r.getWidth();
+            *h = r.getHeight();
+        }
+    }
+
+    void editor_set_size(int w, int h) override {
+        if (!view_) return;
+        ViewRect r{0, 0, w, h};
+        view_->onSize(&r);
+    }
+
+    bool editor_set_scale(double scale, int* w, int* h) override {
+        if (!view_) return false;
+        Ref<IPlugViewContentScaleSupport> s;
+        if (!query(view_.p, &s)) return false;
+        s->setContentScaleFactor(static_cast<IPlugViewContentScaleSupport::ScaleFactor>(scale));
+        ViewRect r{};
+        if (view_->getSize(&r) != kResultTrue) return false;
+        *w = r.getWidth();
+        *h = r.getHeight();
+        return true;
+    }
+
+    void editor_destroy() override {
+        if (view_) {
+            if (view_attached_) view_->removed();
+            view_->setFrame(nullptr);
+        }
+        view_attached_ = false;
+        view_.reset();
+        if (frame_) frame_->release();
+        frame_ = nullptr;
+    }
+
 private:
     void setup_buses() {
         const int32 nin = component_->getBusCount(kAudio, kInput);
@@ -659,6 +772,9 @@ private:
     ParamChanges* out_changes_ = nullptr;
     std::vector<float> scratch_;
     PluginInfo info_;
+    Ref<IPlugView> view_;
+    PlugFrame* frame_ = nullptr;
+    bool view_attached_ = false;
 };
 
 }   // namespace

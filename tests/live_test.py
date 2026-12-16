@@ -13,6 +13,8 @@ import time
 
 APP, SYNTH, SYNTH2 = sys.argv[1], sys.argv[2], sys.argv[3]
 failures = 0
+# What play remembers goes to a folder of the test's own.
+os.environ["JUCE_HOTLOAD_STATE_DIR"] = tempfile.mkdtemp(prefix="jhl-memory-")
 
 
 def check(name, ok, detail=""):

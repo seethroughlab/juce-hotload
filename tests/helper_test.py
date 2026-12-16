@@ -24,9 +24,11 @@ def check(cond, what):
 
 
 class Helper:
-    def __init__(self, exe):
+    def __init__(self, exe, env=None):
+        e = dict(os.environ)
+        e.update(env or {})
         self.p = subprocess.Popen([exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr,
-                                  text=True, bufsize=1)
+                                  text=True, bufsize=1, env=e)
         ready = self.read()
         assert ready.get("ready"), ready
         self.n = 0
@@ -43,6 +45,8 @@ class Helper:
         self.p.stdin.write(json.dumps(req) + "\n")
         self.p.stdin.flush()
         r = self.read()
+        while "event" in r and "id" not in r:   # sent unasked
+            r = self.read()
         assert r.get("id") == self.n, r
         return r
 
@@ -83,6 +87,43 @@ def test_clap(exe, clap):
     check(h.close() == 0, "the helper exits cleanly")
 
 
+def test_window(exe, clap):
+    h = Helper(exe)
+    h.ask(cmd="load", path=clap)
+    r = h.ask(cmd="open_window")
+    check(not r["ok"] and "no editor" in r["error"], "a plugin with no editor: no window (%s)" % r.get("error"))
+    check(h.close() == 0, "the helper exits cleanly")
+
+    # The test synth's editor (JHL_TEST_GUI) draws nothing, but the window is real.
+    for mode in ("fixed", "resizable"):
+        h = Helper(exe, env={"JHL_TEST_GUI": mode})
+        h.ask(cmd="load", path=clap)
+        r = h.ask(cmd="open_window", title="helper test", frame={"x": 220, "y": 240, "w": 400, "h": 260},
+                  activate=False)
+        check(r["ok"], "%s editor: a window opens (%s)" % (mode, r.get("error", "")))
+        if r["ok"]:
+            f = r["frame"]
+            want = (400, 260) if mode == "resizable" else (320, 200)
+            check(abs(f["x"] - 220) <= 2 and abs(f["y"] - 240) <= 2, "%s: at the frame's position (%s)" % (mode, f))
+            check((f["w"], f["h"]) == want and r["resizable"] == (mode == "resizable"),
+                  "%s: at %s x %s (%s)" % (mode, want[0], want[1], f))
+            r = h.ask(cmd="window_frame")
+            check(r["ok"] and r["open"] and r["frame"] == f, "%s: window_frame reports it" % mode)
+            # Audio carries on while the window is open: render works offline too.
+            r = h.ask(cmd="render", seconds=0.2, notes=[{"at": 0.0, "length": 0.1, "key": 69}])
+            check(r["ok"] and r["peak"] > 0.1, "%s: the plugin plays with its window open" % mode)
+            r = h.ask(cmd="close_window")
+            check(r["ok"] and r["frame"] == f, "%s: close_window gives the last frame" % mode)
+            r = h.ask(cmd="window_frame")
+            check(r["ok"] and not r["open"], "%s: and it is closed" % mode)
+        check(h.close() == 0, "the helper exits cleanly with a window")
+    # Quitting with the window still open.
+    h = Helper(exe, env={"JHL_TEST_GUI": "fixed"})
+    h.ask(cmd="load", path=clap)
+    h.ask(cmd="open_window", activate=False)
+    check(h.close() == 0, "the helper quits with its window open")
+
+
 def test_vst3(exe, vst3):
     h = Helper(exe)
     r = h.ask(cmd="load", path=vst3)
@@ -107,6 +148,7 @@ def test_vst3(exe, vst3):
 def main():
     exe, clap = sys.argv[1], sys.argv[2]
     test_clap(exe, clap)
+    test_window(exe, clap)
     vst3 = sys.argv[3] if len(sys.argv) > 3 else os.environ.get("JUCE_HOTLOAD_TEST_VST3")
     if vst3:
         test_vst3(exe, vst3)
