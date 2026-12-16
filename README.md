@@ -44,8 +44,33 @@ helper**, **played live**, **reloaded on every build**, with **the plugin's wind
   silence). Effects are loaded once and never reloaded, so their settings survive every build; their windows open
   too. An effect that fails to load is reported and skipped; one that crashes or stops answering is reported and
   bypassed, and your plugin plays on.
-- **Remembers, per project,** where the plugin's window was and each effect's settings and window, matched by the
-  effect's path and plugin ID, and restores them on the next run. They are kept in one JSON file per project in
+- **Changes the effects while it plays.** Type a command and Enter in the `play` terminal (`help` lists them):
+
+  ```
+  chain             the effects, in order, each bypassed or not, its window, its share of the block
+  add NAME          an installed effect, by part of its name (or its full path), at the end
+  add POS NAME      the same, as effect POS
+  remove N          effect N out of the chain
+  bypass N          effect N off, or on again
+  move N M          effect N to place M
+  open N            effect N's window
+  w                 every window that is closed
+  quit (or q)       stop playing, as Ctrl-C does
+  ```
+
+  `add` looks in the standard folders: `/Library/Audio/Plug-Ins/{VST3,CLAP}` and `~/Library/Audio/Plug-Ins/...`
+  (macOS), `%CommonProgramFiles%\{VST3,CLAP}` and `%LOCALAPPDATA%\Programs\Common\{VST3,CLAP}` (Windows), a
+  few folders down; `JUCE_HOTLOAD_PLUGIN_PATH` (folders separated by `:`, or `;` on Windows) replaces them. A name
+  matched exactly wins; when several effects match, they are listed and none is added (a name in both formats
+  and nothing else gives the VST3). An instrument is refused. The new effect is loaded in its own helper first,
+  then put in the chain at a block boundary with a fade out and in of up to 3 ms each; your plugin is never reloaded or
+  interrupted, and the chain carries on through every build. With `--json` each command's result is an event
+  too: `chain`, `effect_added`, `effect_removed`, `effect_bypass`, `effect_moved`, `help`, and
+  `command_error` (with `matches` when a name is ambiguous).
+- **Remembers, per project,** where the plugin's window was and the effect chain as you left it: its order, what
+  is bypassed, each effect's settings and window. The next `play` of the project with no `--then` starts with
+  that chain; `--then` replaces it (an effect given that was in it, matched by its path and plugin ID, still gets
+  its settings back, as does an effect removed and added again). They are kept in one JSON file per project in
   `~/Library/Application Support/juce-hotload/sessions/` (macOS) or `%APPDATA%\juce-hotload\sessions\` (Windows),
   never in your project; `JUCE_HOTLOAD_STATE_DIR` names another folder.
 

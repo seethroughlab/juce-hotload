@@ -7,8 +7,12 @@
 // opens where the old one was.
 //
 // Effects (`--then`) are loaded once, each in its own helper, from where they are installed (never copied), and
-// are not reloaded: their settings survive every build. Their state and windows are remembered between runs
-// (memory.h). An effect that fails to load is skipped; one that crashes or hangs is bypassed.
+// are not reloaded: their settings survive every build. While it plays the chain can be changed (add_effect,
+// remove_effect, set_bypass, move_effect): a new effect is loaded and attached here, then handed to the audio
+// thread with the new order; a removed one is stopped once the audio thread has let go of it. The plugin is never
+// touched by a chain change. The chain (order, bypass), each effect's state and its window are remembered between
+// runs (memory.h); a run with no `--then` starts with the remembered chain. An effect that fails to load is
+// skipped; one that crashes or hangs is bypassed.
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -53,6 +57,7 @@ struct Notice {
 struct SessionOptions {
     bool windows = true;              // open the plugins' windows
     std::vector<fs::path> effects;    // played after the plugin, in order
+    bool restore_chain = false;       // with no effects given: start with the remembered chain
     fs::path memory;                  // the file of remembered things (memory.h); empty: remember nothing
     std::string played;               // what `play` was given, recorded in that file
 };
@@ -65,10 +70,16 @@ struct Effect {
     std::string state;              // base64, the last saved
     nlohmann::json frame;           // its window's last frame, or null
     bool window_open = false;
-    bool bypassed = false;
-    int slot = -1;                  // its place in the live host's chain
+    bool bypassed = false;          // by the user
+    bool failed = false;            // bypassed because it crashed or hung
+    int slot = -1;                  // its slot in the live host
     std::uint64_t answered = 0;     // blocks answered, at the last check
     std::chrono::steady_clock::time_point last_answer{};
+    double loads[8] = {};           // its slowest block, as a share of the block, in each of the last checks
+    int load_at = 0;
+
+    double load() const;            // the most of those
+    std::string format() const;     // "VST3" or "CLAP"
 };
 
 class Session {
@@ -88,6 +99,17 @@ public:
     // Remembers the effects and windows, then stops everything.
     void stop();
 
+    // Changes to the chain while it plays. Indexes count from 0; `at` may be effects().size() (the end). Each
+    // returns false with `error` set when nothing changed, and leaves what to report in take_notices().
+    bool add_effect(const fs::path& bundle, std::size_t at, std::string* error);
+    bool remove_effect(std::size_t index, std::string* error);
+    bool toggle_bypass(std::size_t index, std::string* error);
+    bool move_effect(std::size_t from, std::size_t to, std::string* error);
+    bool open_effect(std::size_t index, std::string* error);
+    // The chain as it is now: {"event":"chain","effects":[{index, name, path, format, bypassed, failed,
+    // window_open, load}]}.
+    nlohmann::json chain_json() const;
+
     std::vector<Notice> take_notices();
     const LiveOptions& options() const { return options_; }
     LiveHost& host() { return host_; }
@@ -99,6 +121,16 @@ private:
     bool attach(Running& r, std::string* error);
     void save_state();
     void load_effects();
+    // Loads one effect (its remembered state given), attached and ready for a slot. `state` says what became of
+    // the remembered state; `remembered` is the entry it was matched with, or null.
+    bool load_effect(const fs::path& path, Effect* e, std::string* state, nlohmann::json* remembered,
+                     std::string* error);
+    // Hands the chain as it is in effects_ to the audio thread, with the slots newly filled and those let go of.
+    bool publish(const LiveTarget (&added)[kMaxEffects], std::uint32_t freed, std::string* error);
+    // Stops the removed effects the audio thread has let go of.
+    void reap();
+    void finish(Running& r);
+    void changed();
     void open_plugin_window(Running& r, bool activate);
     void open_effect_window(Effect& e, std::size_t index);
     void handle_events();
@@ -120,7 +152,13 @@ private:
 
     std::vector<Effect> effects_;
     nlohmann::json memory_;          // as read at the start
-    std::vector<bool> memory_used_;  // the remembered effects matched by one loaded now
+    nlohmann::json stash_;           // remembered effects not in the chain now (to match one loaded later)
+    bool slot_used_[kMaxEffects] = {};
+    struct Removed {
+        int slot;
+        std::unique_ptr<Running> run;
+    };
+    std::vector<Removed> removing_;  // waiting for the audio thread to let go of them
     nlohmann::json plugin_frame_;    // the plugin's window's last frame, or null
     bool plugin_window_open_ = false;
     std::string last_window_error_;

@@ -10,12 +10,15 @@
 // $JUCE_HOTLOAD_STATE_DIR replaces the folder (tests use it). <hash> is of the played path made absolute, so two
 // projects of the same name are kept apart.
 //
-//   {"version": 1, "played": "/path/to/project",
+//   {"version": 2, "played": "/path/to/project",
 //    "window": {"x": 120, "y": 80, "w": 600, "h": 400},          // the plugin's window, or null
 //    "effects": [{"path": "/Library/.../Reverb.vst3", "id": "<plugin id>", "name": "Reverb",
-//                 "state": "<base64>", "window": {...} | null}]}
+//                 "state": "<base64>", "window": {...} | null, "in_chain": true, "bypassed": false}]}
 //
-// Effects are matched by path and plugin ID, in order (the same effect twice in a chain keeps two entries).
+// The entries with "in_chain" are the chain as it was left, in order: a run with no `--then` starts with it.
+// Those after it are effects not in the chain (removed, or not given this time), kept so their settings come back
+// when they are added again. Effects are matched by path and plugin ID, in order (the same effect twice in a
+// chain keeps two entries). Version 1 files had no "in_chain": their effects are only matched, never restored.
 #include <filesystem>
 #include <string>
 

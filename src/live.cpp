@@ -83,8 +83,11 @@ struct LiveHost::Impl {
 
     // Audio thread state.
     Slot cur, next;
-    Slot fx[kMaxEffects];
-    int num_fx = 0;
+    Slot fx[kMaxEffects];            // by slot
+    int order[kMaxEffects] = {};     // the slots played, in turn
+    int num_order = 0;
+    std::uint32_t chain_seen = 0;    // the last chain change taken
+    int fade_in_left = 0;            // samples still to fade in after a chain change
     std::int64_t sample_pos = 0;
     std::uint32_t noise = 12345;
     ScheduledEvent scratch[kMaxEvents];
@@ -103,6 +106,30 @@ struct LiveHost::Impl {
     std::atomic<std::uint64_t> blocks{0}, late{0}, swaps{0}, worst_load{0}, peak{0}, current_blocks{0};
     std::atomic<bool> fx_bypass[kMaxEffects] = {};
     std::atomic<std::uint64_t> fx_answered[kMaxEffects] = {};
+    std::atomic<std::uint64_t> fx_load[kMaxEffects] = {};
+
+    // Main thread to audio thread: a new chain, written before chain_request is raised and read only once it is.
+    // Audio thread to main thread: chain_done (the change taken) and the slots let go of.
+    int req_order[kMaxEffects] = {};
+    int req_count = 0;
+    LiveTarget req_added[kMaxEffects];
+    std::uint32_t req_freed = 0;
+    std::atomic<std::uint32_t> chain_request{0}, chain_done{0}, freed{0};
+
+    int chain_fade() const { return std::max(1, static_cast<int>(0.003 * sr)); }
+
+    void apply_chain(std::uint32_t seen) {
+        for (int k = 0; k < req_count; ++k) order[k] = req_order[k];
+        num_order = req_count;
+        for (int e = 0; e < kMaxEffects; ++e) {
+            if (req_added[e].audio) fx[e].reset(req_added[e]);
+            else if (req_freed & (1u << e)) fx[e].reset({});
+        }
+        chain_seen = seen;
+        freed.fetch_or(req_freed, std::memory_order_acq_rel);
+        chain_done.store(seen, std::memory_order_release);
+        fade_in_left = chain_fade();
+    }
 
     static void callback(ma_device* d, void* out, const void*, ma_uint32 frames) {
         static_cast<Impl*>(d->pUserData)->process(static_cast<float*>(out), static_cast<int>(frames));
@@ -259,9 +286,13 @@ struct LiveHost::Impl {
 
             // The effects, in turn, within the same deadline. They are fed even when the plugin was late (with
             // silence), so their time runs on; a late effect silences the block.
+            // A chain change waiting is taken at the end of this block, which fades out first.
+            const std::uint32_t change = chain_request.load(std::memory_order_acquire);
+            const bool changing = change != chain_seen;
             bool chain_ok = true;
             std::uint64_t chain_ns = 0;
-            for (int e = 0; e < num_fx && chain_ok; ++e) {
+            for (int k = 0; k < num_order && chain_ok; ++k) {
+                const int e = order[k];
                 if (fx_bypass[e].load(std::memory_order_acquire)) continue;
                 Slot& s = fx[e];
                 const float* stereo[2] = {mix[0], mix[1]};
@@ -271,8 +302,26 @@ struct LiveHost::Impl {
                     break;
                 }
                 fx_answered[e].fetch_add(1, std::memory_order_relaxed);
+                store_max(fx_load[e], double(ns) * 1e-9 / (double(n) / sr));
                 chain_ns += ns;
                 for (int i = 0; i < n; ++i) read_stereo(s, i, &mix[0][i], &mix[1][i]);
+            }
+            if (changing) {
+                const int f = std::min(n, chain_fade());
+                for (int i = n - f; i < n; ++i) {
+                    const float g = static_cast<float>(n - 1 - i) / static_cast<float>(f);
+                    mix[0][i] *= g;
+                    mix[1][i] *= g;
+                }
+            } else if (fade_in_left > 0) {
+                const int f = chain_fade();
+                const int m = std::min(n, fade_in_left);
+                for (int i = 0; i < m; ++i) {
+                    const float g = static_cast<float>(f - fade_in_left + i) / static_cast<float>(f);
+                    mix[0][i] *= g;
+                    mix[1][i] *= g;
+                }
+                fade_in_left -= m;
             }
 
             const bool on_time = heard && chain_ok;
@@ -295,6 +344,7 @@ struct LiveHost::Impl {
                 if (fade_done >= fade_total && got_next) end_swap();
                 else if (fade_done >= fade_total * 4) end_swap();   // the new build is slow to answer: swap anyway
             }
+            if (changing) apply_chain(change);
             sample_pos += n;
             at += n;
         }
@@ -305,24 +355,32 @@ struct LiveHost::Impl {
 LiveHost::LiveHost() : impl_(std::make_unique<Impl>()) {}
 LiveHost::~LiveHost() { stop(); }
 
-bool LiveHost::start(const LiveOptions& o, LiveTarget first, const std::vector<LiveTarget>& chain,
-                     std::string* error) {
+bool LiveHost::start(const LiveOptions& o, LiveTarget first, const std::vector<LiveTarget>& slots,
+                     const std::vector<int>& order, std::string* error) {
     stop();
     auto& m = *impl_;
     m.o = o;
     m.o.block = std::clamp(o.block, 16, kMaxFrames);
     m.cur.reset(first);
     m.next.reset({});
-    if (chain.size() > static_cast<size_t>(kMaxEffects)) {
+    if (slots.size() > static_cast<size_t>(kMaxEffects) || order.size() > slots.size()) {
         *error = "at most " + std::to_string(kMaxEffects) + " effects";
         return false;
     }
-    m.num_fx = static_cast<int>(chain.size());
+    m.num_order = 0;
+    for (int e : order)
+        if (e >= 0 && e < static_cast<int>(slots.size())) m.order[m.num_order++] = e;
     for (int e = 0; e < kMaxEffects; ++e) {
-        m.fx[e].reset(e < m.num_fx ? chain[static_cast<size_t>(e)] : LiveTarget{});
+        m.fx[e].reset(e < static_cast<int>(slots.size()) ? slots[static_cast<size_t>(e)] : LiveTarget{});
         m.fx_bypass[e].store(false);
         m.fx_answered[e].store(0);
+        m.fx_load[e].store(0);
     }
+    m.chain_seen = 0;
+    m.fade_in_left = 0;
+    m.chain_request.store(0);
+    m.chain_done.store(0);
+    m.freed.store(0);
 
     ma_backend null_backend[] = {ma_backend_null};
     if (ma_context_init(o.null_device ? null_backend : nullptr, o.null_device ? 1 : 0, nullptr, &m.context) !=
@@ -379,13 +437,46 @@ LiveTarget LiveHost::take_retired() {
     return r;
 }
 
-void LiveHost::bypass_effect(int i) {
-    if (i >= 0 && i < kMaxEffects) impl_->fx_bypass[i].store(true, std::memory_order_release);
+void LiveHost::bypass_effect(int slot) { set_effect_bypass(slot, true); }
+
+void LiveHost::set_effect_bypass(int slot, bool bypassed) {
+    if (slot >= 0 && slot < kMaxEffects) impl_->fx_bypass[slot].store(bypassed, std::memory_order_release);
 }
 
-std::uint64_t LiveHost::effect_answered(int i) const {
-    return (i >= 0 && i < kMaxEffects) ? impl_->fx_answered[i].load(std::memory_order_relaxed) : 0;
+std::uint64_t LiveHost::effect_answered(int slot) const {
+    return (slot >= 0 && slot < kMaxEffects) ? impl_->fx_answered[slot].load(std::memory_order_relaxed) : 0;
 }
+
+double LiveHost::take_effect_load(int slot) {
+    return (slot >= 0 && slot < kMaxEffects) ? take_double(impl_->fx_load[slot]) : 0.0;
+}
+
+bool LiveHost::set_chain(const std::vector<int>& order, const LiveTarget (&added)[kMaxEffects], std::uint32_t freed) {
+    auto& m = *impl_;
+    if (!chain_applied() || order.size() > static_cast<size_t>(kMaxEffects)) return false;
+    m.req_count = 0;
+    for (int e : order)
+        if (e >= 0 && e < kMaxEffects) m.req_order[m.req_count++] = e;
+    for (int e = 0; e < kMaxEffects; ++e) {
+        m.req_added[e] = added[e];
+        if (added[e].audio) {
+            // The slot is not played until the change is taken, so its counters can be set here.
+            m.fx_bypass[e].store(false);
+            m.fx_answered[e].store(0);
+            m.fx_load[e].store(0);
+        }
+    }
+    m.req_freed = freed;
+    m.chain_request.store(m.chain_request.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+    return true;
+}
+
+bool LiveHost::chain_applied() const {
+    return impl_->chain_request.load(std::memory_order_relaxed) ==
+           impl_->chain_done.load(std::memory_order_acquire);
+}
+
+std::uint32_t LiveHost::take_freed() { return impl_->freed.exchange(0, std::memory_order_acq_rel); }
 
 bool LiveHost::swapping() const { return impl_->in_swap.load(std::memory_order_acquire); }
 

@@ -1,6 +1,10 @@
 #include "session.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cstddef>
+#include <cstdint>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -86,70 +90,95 @@ bool Session::attach(Running& r, std::string* error) {
     return true;
 }
 
-// Each effect in its own helper, given its state from last time, attached. One that fails is reported and left
-// out of the chain.
+double Effect::load() const { return *std::max_element(std::begin(loads), std::end(loads)); }
+
+std::string Effect::format() const {
+    std::string ext = utf8(path.extension());
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::toupper(c)); });
+    return ext.size() > 1 ? ext.substr(1) : ext;
+}
+
+// One effect in its own helper, given its state from last time (the first remembered entry not in the chain
+// with its path and ID), attached.
+bool Session::load_effect(const fs::path& path, Effect* e, std::string* state, json* remembered,
+                          std::string* error) {
+    e->path = path;
+    *state = "fresh";
+    *remembered = nullptr;
+    e->run = launch(path, false, error);
+    if (!e->run) return false;
+    e->id = e->run->info.value("id", std::string());
+    e->name = name_of(e->run->info, "the effect");
+    if (e->run->info.value("inputs", 0) == 0) {
+        *error = e->name + " has no audio input, so it is not an effect";
+        e->run->helper->stop();
+        e->run.reset();
+        return false;
+    }
+    const std::string key = path_key(path);
+    for (std::size_t m = 0; m < stash_.size(); ++m) {
+        const json& r = stash_[m];
+        if (!r.is_object() || r.value("path", std::string()) != key || r.value("id", std::string()) != e->id)
+            continue;
+        *remembered = r;
+        stash_.erase(m);
+        const json& got = *remembered;
+        if (got.contains("window") && is_frame(got["window"])) e->frame = got["window"];
+        const std::string saved = got.value("state", std::string());
+        if (!saved.empty()) {
+            auto loaded = e->run->helper->call({{"cmd", "load_state"}, {"state", saved}}, 30000);
+            if (loaded && loaded->value("ok", false)) *state = "restored";
+            else *state = "not restored: " + error_of(loaded, "the plugin refused it");
+            e->state = saved;   // kept, so a refusal this time does not lose it
+        }
+        break;
+    }
+    if (!attach(*e->run, error)) {
+        e->run->helper->stop();
+        e->run.reset();
+        if (remembered->is_object()) stash_.insert(stash_.begin(), *remembered);   // its settings are not lost
+        return false;
+    }
+    return true;
+}
+
+// The effects given (or, with none given, the chain remembered), each loaded. One that fails is reported and
+// left out of the chain.
 void Session::load_effects() {
-    const json remembered = memory_.contains("effects") && memory_["effects"].is_array() ? memory_["effects"]
-                                                                                       : json::array();
-    memory_used_.assign(remembered.size(), false);
-    for (std::size_t i = 0; i < so_.effects.size(); ++i) {
+    stash_ = memory_.contains("effects") && memory_["effects"].is_array() ? memory_["effects"] : json::array();
+    std::vector<fs::path> paths = so_.effects;
+    const bool restoring = paths.empty() && so_.restore_chain;
+    if (restoring)
+        for (const auto& r : stash_)
+            if (r.is_object() && r.value("in_chain", false) && !r.value("path", std::string()).empty())
+                paths.push_back(from_utf8(r.value("path", std::string())));
+    for (std::size_t i = 0; i < paths.size(); ++i) {
         Effect e;
-        e.path = so_.effects[i];
-        const std::string label = "Effect " + std::to_string(i + 1) + " (" + utf8(e.path.filename()) + ")";
-        std::string error;
-        if (i >= static_cast<std::size_t>(kMaxEffects)) error = "at most " + std::to_string(kMaxEffects) + " effects";
-        else e.run = launch(e.path, false, &error);
-        if (e.run) {
-            e.id = e.run->info.value("id", std::string());
-            e.name = name_of(e.run->info, "the effect");
-            if (e.run->info.value("inputs", 0) == 0) {
-                error = e.name + " has no audio input, so it is not an effect";
-                e.run->helper->stop();
-                e.run.reset();
-            }
-        }
-        // Its state and window from last time: the first remembered entry with its path and ID.
-        std::string state = "fresh";
-        if (e.run) {
-            const std::string key = path_key(e.path);
-            for (std::size_t m = 0; m < remembered.size(); ++m) {
-                const json& r = remembered[m];
-                if (memory_used_[m] || !r.is_object() || r.value("path", std::string()) != key ||
-                    r.value("id", std::string()) != e.id)
-                    continue;
-                memory_used_[m] = true;
-                if (r.contains("window") && is_frame(r["window"])) e.frame = r["window"];
-                const std::string saved = r.value("state", std::string());
-                if (!saved.empty()) {
-                    auto loaded = e.run->helper->call({{"cmd", "load_state"}, {"state", saved}}, 30000);
-                    if (loaded && loaded->value("ok", false)) {
-                        state = "restored";
-                        e.state = saved;
-                    } else {
-                        state = "not restored: " + error_of(loaded, "the plugin refused it");
-                        e.state = saved;   // kept, so a refusal this time does not lose it
-                    }
-                }
-                break;
-            }
-            if (!attach(*e.run, &error)) {
-                e.run->helper->stop();
-                e.run.reset();
-            }
-        }
-        if (!e.run) {
-            notice({{"event", "effect_failed"}, {"index", i + 1}, {"path", utf8(e.path)}, {"error", error}},
+        const std::string label = "Effect " + std::to_string(i + 1) + " (" + utf8(paths[i].filename()) + ")";
+        std::string error, state;
+        json remembered;
+        bool ok = false;
+        if (effects_.size() >= static_cast<std::size_t>(kMaxEffects))
+            error = "at most " + std::to_string(kMaxEffects) + " effects";
+        else
+            ok = load_effect(paths[i], &e, &state, &remembered, &error);
+        if (!ok) {
+            notice({{"event", "effect_failed"}, {"index", i + 1}, {"path", utf8(paths[i])}, {"error", error}},
                    label + " did not load (" + error + "); playing without it.");
-        } else {
-            std::string text = "Then effect " + std::to_string(i + 1) + ": " + e.name;
-            if (!e.run->info.value("version", std::string()).empty())
-                text += " " + e.run->info.value("version", std::string());
-            if (state == "restored") text += ", its settings from last time restored";
-            else if (state != "fresh") text += ", its settings from last time " + state;
-            notice({{"event", "effect"}, {"index", i + 1}, {"path", utf8(e.path)}, {"info", e.run->info},
-                    {"state", state}},
-                   text + ".");
+            continue;
         }
+        if (restoring && remembered.is_object()) e.bypassed = remembered.value("bypassed", false);
+        std::string text = "Then effect " + std::to_string(effects_.size() + 1) + ": " + e.name;
+        if (!e.run->info.value("version", std::string()).empty())
+            text += " " + e.run->info.value("version", std::string());
+        if (restoring) text += ", as in the chain last time";
+        if (state == "restored") text += ", its settings from last time restored";
+        else if (state != "fresh") text += ", its settings from last time " + state;
+        if (e.bypassed) text += " (bypassed)";
+        json ev = {{"event", "effect"}, {"index", effects_.size() + 1}, {"path", utf8(e.path)},
+                   {"info", e.run->info}, {"state", state}, {"bypassed", e.bypassed}};
+        if (restoring) ev["from"] = "memory";
+        notice(ev, text + ".");
         effects_.push_back(std::move(e));
     }
 }
@@ -163,15 +192,17 @@ LoadReport Session::start(const fs::path& bundle) {
     if (!options_.pattern_set) make_pattern(instrument ? "chord" : "none", &options_.pattern);
     if (!options_.source_set) options_.source = instrument ? Source::Silence : Source::Pulse;
     load_effects();
-    std::vector<LiveTarget> chain;
+    std::vector<LiveTarget> slots;
+    std::vector<int> order;
     for (auto& e : effects_) {
-        if (!e.run) continue;
-        e.slot = static_cast<int>(chain.size());
-        chain.push_back({e.run->audio.get(), e.run->info.value("inputs", 2), e.run->info.value("outputs", 2)});
+        e.slot = static_cast<int>(slots.size());
+        slot_used_[e.slot] = true;
+        if (!e.bypassed) order.push_back(e.slot);
+        slots.push_back({e.run->audio.get(), e.run->info.value("inputs", 2), e.run->info.value("outputs", 2)});
     }
     LiveTarget t{r->audio.get(), r->info.value("inputs", 0), r->info.value("outputs", 2)};
     current_ = std::move(r);
-    if (!host_.start(options_, t, chain, &rep.error)) return rep;
+    if (!host_.start(options_, t, slots, order, &rep.error)) return rep;
     started_ = true;
     rep.ok = true;
     rep.info = current_->info;
@@ -183,8 +214,7 @@ LoadReport Session::start(const fs::path& bundle) {
     last_remember_ = now;
     if (so_.windows) {
         // The effects' windows first, then the plugin's on top.
-        for (std::size_t i = 0; i < effects_.size(); ++i)
-            if (effects_[i].run) open_effect_window(effects_[i], i);
+        for (std::size_t i = 0; i < effects_.size(); ++i) open_effect_window(effects_[i], i);
         open_plugin_window(*current_, true);
     }
     return rep;
@@ -213,7 +243,7 @@ void Session::open_plugin_window(Running& r, bool activate) {
 }
 
 void Session::open_effect_window(Effect& e, std::size_t index) {
-    if (!e.run || e.bypassed || e.window_open) return;
+    if (!e.run || e.failed || e.window_open || !e.run->helper->running()) return;
     json req = {{"cmd", "open_window"},
                 {"title", e.name + " (effect " + std::to_string(index + 1) + ") - juce-hotload"},
                 {"activate", false},
@@ -340,30 +370,33 @@ void Session::handle_events() {
 
 void Session::save_effect_states() {
     for (auto& e : effects_) {
-        if (!e.run || e.bypassed || !e.run->helper->running()) continue;
+        if (!e.run || e.failed || !e.run->helper->running()) continue;
         auto r = e.run->helper->call({{"cmd", "save_state"}}, 5000);
         if (r && r->value("ok", false)) e.state = r->value("state", std::string());
     }
 }
 
-// Writes what is to be remembered: the plugin's window, and each effect's state and window. Remembered effects
-// not loaded this time (one that failed, or left out of the chain) are kept, up to a limit.
+// Writes what is to be remembered: the plugin's window, and the chain, each effect with its state and window.
+// Remembered effects not in the chain now (one that failed to load, or was removed) are kept after it, up to a
+// limit, so an effect added again gets its settings back.
 void Session::remember() {
     if (so_.memory.empty() || !started_) return;
     json m = json::object();
-    m["version"] = 1;
+    m["version"] = 2;
     m["played"] = so_.played;
     m["window"] = plugin_frame_;
     json list = json::array();
     for (const auto& e : effects_) {
         if (e.id.empty()) continue;
         list.push_back({{"path", path_key(e.path)}, {"id", e.id}, {"name", e.name}, {"state", e.state},
-                        {"window", e.frame}});
+                        {"window", e.frame}, {"in_chain", true}, {"bypassed", e.bypassed}});
     }
-    if (memory_.contains("effects") && memory_["effects"].is_array()) {
-        const json& old = memory_["effects"];
-        for (std::size_t i = 0; i < old.size() && list.size() < 32; ++i)
-            if (i >= memory_used_.size() || !memory_used_[i]) list.push_back(old[i]);
+    for (std::size_t i = 0; i < stash_.size() && list.size() < 32; ++i) {
+        json old = stash_[i];
+        if (!old.is_object()) continue;
+        old["in_chain"] = false;
+        old.erase("bypassed");
+        list.push_back(old);
     }
     m["effects"] = list;
     if (!write_memory(so_.memory, m) && !memory_write_failed_) {
@@ -375,6 +408,7 @@ void Session::remember() {
 
 void Session::tick() {
     handle_events();
+    reap();
     // A helper the audio thread has let go of: stop it.
     const LiveTarget gone = host_.take_retired();
     if (gone.audio) {
@@ -408,13 +442,18 @@ void Session::tick() {
     // Effects: one that crashed, or has answered nothing for 3 s, is bypassed. (One that hangs holds up those
     // after it, so only the first is blamed at a time.)
     if (started_) {
+        // Each effect's slowest block since the last check, kept for chain_json().
+        for (auto& e : effects_) {
+            e.loads[e.load_at] = host_.take_effect_load(e.slot);
+            e.load_at = (e.load_at + 1) % 8;
+        }
         for (std::size_t i = 0; i < effects_.size(); ++i) {
             Effect& e = effects_[i];
-            if (!e.run || e.bypassed) continue;
+            if (!e.run || e.bypassed || e.failed) continue;
             const std::string label = "Effect " + std::to_string(i + 1) + " (" + e.name + ")";
             if (!e.run->helper->running()) {
                 host_.bypass_effect(e.slot);
-                e.bypassed = true;
+                e.failed = true;
                 e.window_open = false;
                 notice({{"event", "effect_crashed"}, {"index", i + 1}},
                        label + " stopped (a crash?); it is bypassed. Its settings from before are kept.");
@@ -426,7 +465,7 @@ void Session::tick() {
                 e.last_answer = now;
             } else if (now - e.last_answer > std::chrono::seconds(3)) {
                 host_.bypass_effect(e.slot);
-                e.bypassed = true;
+                e.failed = true;
                 notice({{"event", "effect_hung"}, {"index", i + 1}},
                        label + " has not answered in time for 3 s; it is bypassed.");
                 for (std::size_t k = i + 1; k < effects_.size(); ++k) effects_[k].last_answer = now;
@@ -450,7 +489,7 @@ void Session::stop() {
             if (f && f->value("open", false) && is_frame((*f)["frame"])) plugin_frame_ = (*f)["frame"];
         }
         for (auto& e : effects_) {
-            if (!e.run || e.bypassed || !e.run->helper->running()) continue;
+            if (!e.run || e.failed || !e.run->helper->running()) continue;
             auto f = e.run->helper->call({{"cmd", "window_frame"}}, 2000);
             if (f && f->value("open", false) && is_frame((*f)["frame"])) e.frame = (*f)["frame"];
         }
@@ -459,16 +498,6 @@ void Session::stop() {
         host_.stop();
     }
     started_ = false;
-    auto finish = [](Running& r) {
-        if (r.audio) {
-            r.audio->block()->quit.store(1);
-            r.audio->ring_helper();
-        }
-        if (r.helper) {
-            if (!r.crashed && r.helper->running()) r.helper->call({{"cmd", "detach"}}, 2000);
-            r.helper->stop();
-        }
-    };
     for (auto& r : retiring_) finish(*r);
     retiring_.clear();
     if (current_) finish(*current_);
@@ -476,6 +505,231 @@ void Session::stop() {
     for (auto& e : effects_)
         if (e.run) finish(*e.run);
     effects_.clear();
+    for (auto& r : removing_) finish(*r.run);
+    removing_.clear();
+}
+
+void Session::finish(Running& r) {
+    if (r.audio) {
+        r.audio->block()->quit.store(1);
+        r.audio->ring_helper();
+    }
+    if (r.helper) {
+        if (!r.crashed && r.helper->running()) r.helper->call({{"cmd", "detach"}}, 2000);
+        r.helper->stop();
+    }
+}
+
+// The chain to the audio thread: the slots of the effects that play, in order. Waits (briefly) for an earlier
+// change to be taken first, and for this one, so a command's result is what is heard.
+bool Session::publish(const LiveTarget (&added)[kMaxEffects], std::uint32_t freed, std::string* error) {
+    std::vector<int> order;
+    for (const auto& e : effects_)
+        if (!e.bypassed && !e.failed) order.push_back(e.slot);
+    const auto wait = [&] {
+        for (int i = 0; i < 400 && !host_.chain_applied(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        return host_.chain_applied();
+    };
+    if (!wait() || !host_.set_chain(order, added, freed)) {
+        *error = "the audio is not running, so the chain cannot change now";
+        return false;
+    }
+    wait();
+    return true;
+}
+
+void Session::reap() {
+    const std::uint32_t freed = host_.take_freed();
+    if (!freed) return;
+    for (auto it = removing_.begin(); it != removing_.end();) {
+        if (!(freed & (1u << it->slot))) {
+            ++it;
+            continue;
+        }
+        finish(*it->run);
+        slot_used_[it->slot] = false;
+        it = removing_.erase(it);
+    }
+}
+
+// After a change: the effects' settings and the chain written down now, not at the next 10 s.
+void Session::changed() {
+    save_effect_states();
+    remember();
+    last_remember_ = std::chrono::steady_clock::now();
+}
+
+bool Session::add_effect(const fs::path& bundle, std::size_t at, std::string* error) {
+    if (!started_) {
+        *error = "nothing is playing yet";
+        return false;
+    }
+    if (effects_.size() >= static_cast<std::size_t>(kMaxEffects)) {
+        *error = "the chain is full (at most " + std::to_string(kMaxEffects) + " effects)";
+        return false;
+    }
+    int slot = -1;
+    for (int k = 0; k < kMaxEffects && slot < 0; ++k)
+        if (!slot_used_[k]) slot = k;
+    if (slot < 0) {
+        *error = "an effect just removed is still being stopped; try again";
+        return false;
+    }
+    Effect e;
+    std::string state;
+    json remembered;
+    if (!load_effect(bundle, &e, &state, &remembered, error)) return false;
+    e.slot = slot;
+    e.last_answer = std::chrono::steady_clock::now();
+    at = std::min(at, effects_.size());
+    LiveTarget added[kMaxEffects] = {};
+    added[slot] = {e.run->audio.get(), e.run->info.value("inputs", 2), e.run->info.value("outputs", 2)};
+    effects_.insert(effects_.begin() + static_cast<std::ptrdiff_t>(at), std::move(e));
+    if (!publish(added, 0, error)) {
+        finish(*effects_[at].run);
+        if (remembered.is_object()) stash_.insert(stash_.begin(), remembered);
+        effects_.erase(effects_.begin() + static_cast<std::ptrdiff_t>(at));
+        return false;
+    }
+    slot_used_[slot] = true;
+    Effect& in = effects_[at];
+    std::string text = "Added " + in.name + " as effect " + std::to_string(at + 1);
+    if (state == "restored") text += ", its settings from last time restored";
+    else if (state != "fresh") text += ", its settings from last time " + state;
+    notice({{"event", "effect_added"}, {"index", at + 1}, {"path", utf8(in.path)}, {"info", in.run->info},
+            {"state", state}},
+           text + ".");
+    if (so_.windows) open_effect_window(in, at);
+    changed();
+    return true;
+}
+
+bool Session::remove_effect(std::size_t index, std::string* error) {
+    if (index >= effects_.size()) {
+        *error = "no effect " + std::to_string(index + 1);
+        return false;
+    }
+    Effect& e = effects_[index];
+    const bool alive = e.run && !e.failed && e.run->helper->running();
+    // Its settings and window kept, so adding it again restores them.
+    if (alive) {
+        if (auto r = e.run->helper->call({{"cmd", "save_state"}}, 5000); r && r->value("ok", false))
+            e.state = r->value("state", std::string());
+        if (auto f = e.run->helper->call({{"cmd", "window_frame"}}, 2000);
+            f && f->value("open", false) && is_frame((*f)["frame"]))
+            e.frame = (*f)["frame"];
+    }
+    Effect gone = std::move(e);
+    effects_.erase(effects_.begin() + static_cast<std::ptrdiff_t>(index));
+    const LiveTarget none[kMaxEffects] = {};
+    if (!publish(none, 1u << gone.slot, error)) {
+        effects_.insert(effects_.begin() + static_cast<std::ptrdiff_t>(index), std::move(gone));
+        return false;
+    }
+    if (alive && gone.window_open) gone.run->helper->call({{"cmd", "close_window"}}, 2000);
+    if (!gone.id.empty())
+        stash_.insert(stash_.begin(), json{{"path", path_key(gone.path)}, {"id", gone.id}, {"name", gone.name},
+                                           {"state", gone.state}, {"window", gone.frame}});
+    notice({{"event", "effect_removed"}, {"index", index + 1}, {"name", gone.name}, {"path", utf8(gone.path)}},
+           "Removed effect " + std::to_string(index + 1) + " (" + gone.name + ").");
+    removing_.push_back({gone.slot, std::move(gone.run)});
+    reap();
+    changed();
+    return true;
+}
+
+bool Session::toggle_bypass(std::size_t index, std::string* error) {
+    if (index >= effects_.size()) {
+        *error = "no effect " + std::to_string(index + 1);
+        return false;
+    }
+    Effect& e = effects_[index];
+    const LiveTarget none[kMaxEffects] = {};
+    const bool was_bypassed = e.bypassed, was_failed = e.failed;
+    if (e.failed) {
+        // One bypassed because it hung can be tried again; one that crashed cannot.
+        if (!e.run->helper->running()) {
+            *error = e.name + " crashed; remove it, then add it again";
+            return false;
+        }
+        e.failed = false;
+        e.bypassed = false;
+        host_.set_effect_bypass(e.slot, false);
+    } else {
+        e.bypassed = !e.bypassed;
+    }
+    if (!publish(none, 0, error)) {
+        e.bypassed = was_bypassed;
+        e.failed = was_failed;
+        if (was_failed) host_.bypass_effect(e.slot);
+        return false;
+    }
+    // It answered nothing while bypassed: that is not a hang.
+    e.last_answer = std::chrono::steady_clock::now();
+    notice({{"event", "effect_bypass"}, {"index", index + 1}, {"name", e.name}, {"bypassed", e.bypassed}},
+           "Effect " + std::to_string(index + 1) + " (" + e.name + ") " + (e.bypassed ? "bypassed." : "on."));
+    changed();
+    return true;
+}
+
+bool Session::move_effect(std::size_t from, std::size_t to, std::string* error) {
+    if (from >= effects_.size() || to >= effects_.size()) {
+        *error = "no effect " + std::to_string((from >= effects_.size() ? from : to) + 1);
+        return false;
+    }
+    const auto rotate = [&](std::size_t a, std::size_t b) {
+        const auto at = [&](std::size_t k) { return effects_.begin() + static_cast<std::ptrdiff_t>(k); };
+        if (a < b) std::rotate(at(a), at(a + 1), at(b + 1));
+        else if (a > b) std::rotate(at(b), at(a), at(a + 1));
+    };
+    rotate(from, to);
+    const LiveTarget none[kMaxEffects] = {};
+    if (!publish(none, 0, error)) {
+        rotate(to, from);
+        return false;
+    }
+    notice({{"event", "effect_moved"}, {"from", from + 1}, {"to", to + 1}, {"name", effects_[to].name}},
+           "Moved " + effects_[to].name + " from effect " + std::to_string(from + 1) + " to " +
+               std::to_string(to + 1) + ".");
+    changed();
+    return true;
+}
+
+bool Session::open_effect(std::size_t index, std::string* error) {
+    if (index >= effects_.size()) {
+        *error = "no effect " + std::to_string(index + 1);
+        return false;
+    }
+    Effect& e = effects_[index];
+    if (!e.run || !e.run->helper->running()) {
+        *error = e.name + " is not running";
+        return false;
+    }
+    if (e.window_open) {
+        // Already open: brought to the front.
+        auto rep = e.run->helper->call({{"cmd", "open_window"}, {"activate", true}}, 15000);
+        if (rep && rep->value("ok", false)) {
+            notice({{"event", "window"}, {"of", "effect"}, {"index", index + 1}, {"frame", (*rep)["frame"]},
+                    {"resizable", rep->value("resizable", false)}},
+                   "");
+            return true;
+        }
+        e.window_open = false;
+    }
+    open_effect_window(e, index);
+    return true;
+}
+
+json Session::chain_json() const {
+    json list = json::array();
+    for (std::size_t i = 0; i < effects_.size(); ++i) {
+        const Effect& e = effects_[i];
+        list.push_back({{"index", i + 1}, {"name", e.name}, {"path", utf8(e.path)}, {"format", e.format()},
+                        {"bypassed", e.bypassed}, {"failed", e.failed}, {"window_open", e.window_open},
+                        {"load", e.load()}});
+    }
+    return {{"event", "chain"}, {"effects", list}};
 }
 
 }   // namespace hotload
