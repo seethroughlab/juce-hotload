@@ -6,7 +6,8 @@
 //   juce-hotload play    [project-or-build-dir | plugin.vst3 | plugin.clap] [--plugin NAME] [--format vst3|clap]
 //                           [--config NAME] [--pattern NAME] [--input SOURCE] [--tempo BPM] [--block FRAMES]
 //                           [--rate HZ] [--seconds N] [--settle MS] [--null-device] [--json]
-//       plays the plugin, and swaps in each new build as it lands
+//                           [--then EFFECT.vst3|EFFECT.clap]... [--no-window]
+//       plays the plugin (through the effects, if any), and swaps in each new build as it lands
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -29,6 +30,7 @@
 #include "helper_process.h"
 #include "ipc.h"
 #include "live.h"
+#include "memory.h"
 #include "pattern.h"
 #include "session.h"
 #include "watch.h"
@@ -56,6 +58,8 @@ struct Options {
     int rate = 48000;
     double seconds = 0;    // 0: until Ctrl-C
     bool null_device = false;
+    bool windows = true;
+    std::vector<std::string> effects;   // --then, in order
 };
 
 void usage() {
@@ -66,8 +70,8 @@ void usage() {
                  "  juce-hotload play    [project-or-build-dir | plugin.vst3 | plugin.clap] [--plugin NAME]\n"
                  "                          [--format vst3|clap] [--config NAME] [--pattern NAME] [--input SOURCE]\n"
                  "                          [--tempo BPM] [--block FRAMES] [--rate HZ] [--seconds N] [--settle MS]\n"
-                 "                          [--null-device] [--json]\n"
-                 "    plays the plugin, and swaps in each new build as it lands\n"
+                 "                          [--null-device] [--json] [--then EFFECT.vst3|EFFECT.clap]... [--no-window]\n"
+                 "    plays the plugin (through the effects), and swaps in each new build as it lands\n"
                  "    patterns: " << pattern_names() << "\n"
                  "    inputs (for effects): silence, sine, noise, pulse\n";
 }
@@ -97,6 +101,8 @@ bool parse(int argc, char** argv, Options* o) {
         else if (a == "--rate") { if (!next(&v)) return false; o->rate = std::clamp(std::atoi(v.c_str()), 8000, 384000); }
         else if (a == "--seconds") { if (!next(&v)) return false; o->seconds = std::max(0.0, std::atof(v.c_str())); }
         else if (a == "--null-device") o->null_device = true;
+        else if (a == "--no-window") o->windows = false;
+        else if (a == "--then") { if (!next(&v)) return false; o->effects.push_back(v); }
         else if (a == "--plugin") { if (!next(&o->plugin)) return false; }
         else if (a == "--format") { if (!next(&o->format)) return false; }
         else if (!a.empty() && a[0] == '-') return false;
@@ -386,15 +392,37 @@ int cmd_play(const Options& o) {
         return 64;
     }
 
+    SessionOptions so;
+    so.windows = o.windows;
+    for (const auto& e : o.effects) so.effects.push_back(from_utf8(e));
+    so.memory = memory_file(o.dir);
+    so.played = utf8(fs::absolute(o.dir));
+
     BuildCopies copies;
     std::unique_ptr<Session> session;
     std::signal(SIGINT, on_interrupt);
 
+    auto tell = [&](const std::vector<Notice>& notices) {
+        for (const auto& n : notices)
+            if (o.as_json || !n.text.empty()) say(o, n.event, n.text);
+    };
+
+    // Typing w and Enter opens the windows again (the plugin's and the effects').
+    static std::atomic<bool> open_windows{false};
+    if (o.windows)
+        std::thread([] {
+            std::string line;
+            while (std::getline(std::cin, line))
+                if (!line.empty() && (line[0] == 'w' || line[0] == 'W')) open_windows = true;
+        }).detach();
+
     // Starts the session on its first build; the pattern and input default by what the plugin is.
     auto begin = [&](const Followed& f) -> bool {
-        session = std::make_unique<Session>(lo, &copies);
+        session = std::make_unique<Session>(lo, &copies, so);
         const LoadReport rep = session->start(f.bundle);
+        const auto notices = session->take_notices();
         if (!rep.ok) {
+            tell(notices);
             say(o, {{"event", "failed"}, {"build", utf8(f.bundle)}, {"error", rep.error}},
                 "Could not play " + f.label + ": " + rep.error);
             session.reset();
@@ -404,6 +432,7 @@ int cmd_play(const Options& o) {
         say(o, {{"event", "playing"}, {"build", utf8(f.bundle)}, {"info", rep.info}, {"seconds", rep.seconds}},
             "Playing " + f.label + ": " + describe(rep) + (instrument ? ", pattern " : ", input ") +
                 (instrument ? session->options().pattern.name : source_name(session->options().source)) + ".");
+        tell(notices);
         return true;
     };
 
@@ -439,6 +468,7 @@ int cmd_play(const Options& o) {
                 continue;
             }
             const LoadReport rep = session->reload(f.bundle);
+            const auto notices = session->take_notices();
             if (rep.ok) {
                 ++reloads;
                 hung = false;
@@ -446,7 +476,9 @@ int cmd_play(const Options& o) {
                 say(o, {{"event", "reloaded"}, {"build", utf8(f.bundle)}, {"info", rep.info}, {"state", rep.state},
                         {"state_bytes", rep.state_bytes}, {"seconds", rep.seconds}},
                     "Reloaded " + f.label + ": " + describe(rep) + ".");
+                tell(notices);
             } else {
+                tell(notices);
                 ++failed_reloads;
                 say(o, {{"event", "reload_failed"}, {"build", utf8(f.bundle)}, {"error", rep.error}},
                     "The new build of " + f.label + " did not load (" + rep.error + "); the last one keeps playing.");
@@ -457,8 +489,9 @@ int cmd_play(const Options& o) {
             continue;
         }
 
-        const std::string note = session->tick();
-        if (!note.empty()) say(o, {{"event", "crashed"}}, note);
+        if (open_windows.exchange(false)) session->open_windows();
+        session->tick();
+        tell(session->take_notices());
 
         const LiveStats now_stats = session->host().take_stats();
         peak = std::max(peak, now_stats.peak);
@@ -499,11 +532,18 @@ int cmd_play(const Options& o) {
         if (o.seconds > 0 && t >= o.seconds) break;
     }
     const bool crashed = session && session->current() && session->current()->crashed;
-    if (session) session->stop();
+    json effects = json::array();
+    if (session)
+        for (const auto& e : session->effects())
+            effects.push_back({{"name", e.name}, {"loaded", e.run != nullptr}, {"bypassed", e.bypassed}});
+    if (session) {
+        session->stop();
+        tell(session->take_notices());
+    }
     if (o.as_json)
         std::cout << json{{"event", "summary"}, {"blocks", s.blocks}, {"late", s.late}, {"swaps", s.swaps},
                           {"reloads", reloads}, {"failed_reloads", failed_reloads}, {"crashed", crashed},
-                          {"hung", hung}, {"peak", overall_peak}, {"slowest", overall_worst}}
+                          {"hung", hung}, {"peak", overall_peak}, {"slowest", overall_worst}, {"effects", effects}}
                          .dump()
                   << std::endl;
     if (!session && !first) return 2;

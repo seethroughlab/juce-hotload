@@ -6,10 +6,15 @@
 // A new build is swapped in without a gap: the new helper starts receiving blocks alongside the old one, the notes
 // being held are played again on it, and the output crossfades from old to new over a few milliseconds. The old
 // helper is then handed back (take_retired) to be stopped.
+//
+// Effects can follow the plugin: each in its own helper, each block passed from one to the next within the same
+// deadline. The chain is fixed when the host starts (effects are not reloaded); an effect that crashes or hangs is
+// bypassed.
 #include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "ipc.h"
 #include "pattern.h"
@@ -48,12 +53,19 @@ struct LiveTarget {
     int inputs = 0, outputs = 2;
 };
 
+constexpr int kMaxEffects = 8;
+
 class LiveHost {
 public:
     LiveHost();
     ~LiveHost();
-    // Opens the device and plays `first` (already attached by its helper).
-    bool start(const LiveOptions& o, LiveTarget first, std::string* error);
+    // Opens the device and plays `first` (already attached by its helper), through the effects in `chain` (each
+    // attached too; at most kMaxEffects).
+    bool start(const LiveOptions& o, LiveTarget first, const std::vector<LiveTarget>& chain, std::string* error);
+    // Stops sending blocks to effect `i` of the chain, for good: the plugin's sound goes past it.
+    void bypass_effect(int i);
+    // Blocks effect `i` has answered in time, since start.
+    std::uint64_t effect_answered(int i) const;
     void stop();
     // Swaps in another helper. Returns false if a swap is still under way.
     bool swap_to(LiveTarget next);

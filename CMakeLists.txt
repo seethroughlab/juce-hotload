@@ -52,7 +52,7 @@ else()
     target_compile_options(hotload_ipc PRIVATE -Wall -Wextra)
 endif()
 
-add_library(hotload_core STATIC src/discovery.cpp src/watch.cpp src/copies.cpp)
+add_library(hotload_core STATIC src/discovery.cpp src/watch.cpp src/copies.cpp src/memory.cpp)
 target_include_directories(hotload_core PUBLIC src)
 target_link_libraries(hotload_core PUBLIC nlohmann_json::nlohmann_json)
 if(MSVC)
@@ -116,6 +116,10 @@ if(BUILD_TESTING)
     target_include_directories(test_sine_clap_v2 PRIVATE ${clap_SOURCE_DIR}/include)
     target_compile_definitions(test_sine_clap_v2 PRIVATE TEST_SINE_VERSION="2.0.0" TEST_SINE_GAIN=0.2f)
     set_target_properties(test_sine_clap_v2 PROPERTIES PREFIX "" OUTPUT_NAME "Test Sine v2" SUFFIX ".clap")
+    # A tiny CLAP effect (a saved gain) for the effect chain's tests.
+    add_library(test_gain_clap MODULE tests/fixtures/gain_clap.cpp)
+    target_include_directories(test_gain_clap PRIVATE ${clap_SOURCE_DIR}/include)
+    set_target_properties(test_gain_clap PROPERTIES PREFIX "" OUTPUT_NAME "Test Gain" SUFFIX ".clap")
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     add_test(NAME helper_tests
         COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/helper_test.py
@@ -123,4 +127,8 @@ if(BUILD_TESTING)
     add_test(NAME live_tests
         COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/live_test.py
                 $<TARGET_FILE:juce-hotload> $<TARGET_FILE:test_sine_clap> $<TARGET_FILE:test_sine_clap_v2>)
+    add_test(NAME chain_tests
+        COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/chain_test.py
+                $<TARGET_FILE:juce-hotload> $<TARGET_FILE:test_sine_clap> $<TARGET_FILE:test_sine_clap_v2>
+                $<TARGET_FILE:test_gain_clap>)
 endif()

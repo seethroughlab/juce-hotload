@@ -106,7 +106,7 @@ public:
 };
 
 std::unique_ptr<Window> Window::create(const std::string& title, int w, int h, bool resizable, const Frame* at,
-                                       WindowDelegate* delegate, std::string* error) {
+                                       int cascade, WindowDelegate* delegate, std::string* error) {
     auto win = std::make_unique<MacWindow>();
     win->delegate = delegate;
     const NSRect rect = NSMakeRect(0, 0, std::max(w, 1), std::max(h, 1));
@@ -134,7 +134,15 @@ std::unique_ptr<Window> Window::create(const std::string& title, int w, int h, b
             placed = true;
         }
     }
-    if (!placed) [win->window center];
+    if (!placed) {
+        [win->window center];
+        if (cascade > 0) {
+            NSRect f = win->window.frame;
+            f.origin.x += 30 * cascade;
+            f.origin.y -= 30 * cascade;
+            if (reachable(f)) [win->window setFrame:f display:NO];
+        }
+    }
     return win;
 }
 

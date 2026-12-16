@@ -174,7 +174,8 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }   // namespace
 
 std::unique_ptr<Window> Window::create(const std::string& title, int w, int h, bool resizable, const Frame* at,
-                                       WindowDelegate* delegate, std::string* error) {
+                                       int cascade, WindowDelegate* delegate, std::string* error) {
+    (void)cascade;   // CW_USEDEFAULT cascades already
     w = std::max(w, 1);
     h = std::max(h, 1);
     auto win = std::make_unique<WinWindow>();

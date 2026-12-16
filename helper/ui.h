@@ -40,9 +40,11 @@ public:
 
 class Window {
 public:
-    // A new, hidden window with a content area of w x h at `at` (when given and on a screen; else centred).
+    // A new, hidden window with a content area of w x h at `at` (when given and on a screen). Else where new
+    // windows go: centred on macOS, moved down and right by `cascade` steps so several do not hide each other;
+    // where Windows puts it (which cascades).
     static std::unique_ptr<Window> create(const std::string& title, int w, int h, bool resizable, const Frame* at,
-                                          WindowDelegate* delegate, std::string* error);
+                                          int cascade, WindowDelegate* delegate, std::string* error);
     virtual ~Window() = default;
     // The view the plugin's editor goes in: an NSView* on macOS, an HWND on Windows.
     virtual void* native_parent() = 0;

@@ -11,9 +11,10 @@
 //   {"cmd":"attach","shm":"/jhl.123.1","sample_rate":48000,"block":256}
 //       starts live processing: a real-time thread answers the app's blocks in shared memory (src/ipc.h)
 //   {"cmd":"detach"}
-//   {"cmd":"open_window","title":"My Synth","frame":{"x":100,"y":80,"w":600,"h":400},"activate":true}
+//   {"cmd":"open_window","title":"My Synth","frame":{"x":100,"y":80,"w":600,"h":400},"activate":true,"cascade":0}
 //       opens the plugin's editor in a window of its own: at the frame's position (if on a screen), at its size
-//       (if the editor can resize). -> {"ok":true,"frame":{...},"resizable":true}
+//       (if the editor can resize); with no frame, `cascade` steps from where new windows go.
+//       -> {"ok":true,"frame":{...},"resizable":true}
 //   {"cmd":"window_frame"}               -> {"ok":true,"open":true,"frame":{...},"focused":false}
 //   {"cmd":"close_window"}               -> {"ok":true,"frame":{...}|null}
 //   {"cmd":"quit"}
@@ -325,7 +326,8 @@ public:
         std::string error;
         // The window first, so the editor can be told the scale of the screen it will be on.
         window_ = ui::Window::create(req.value("title", plugin.info().name), have_size ? at.w : 400,
-                                     have_size ? at.h : 300, false, have_at ? &at : nullptr, this, &error);
+                                     have_size ? at.h : 300, false, have_at ? &at : nullptr,
+                                     req.value("cascade", 0), this, &error);
         if (!window_) return fail(error, req);
         plugin_ = &plugin;
         int w = 0, h = 0;
