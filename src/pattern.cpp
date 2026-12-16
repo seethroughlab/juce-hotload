@@ -4,7 +4,7 @@
 
 namespace hotload {
 
-const char* pattern_names() { return "chord, arp, bass, climb, hit, none"; }
+const char* pattern_names() { return "chord, arp, bass, climb, hit, drums, kit, none"; }
 
 bool make_pattern(const std::string& name, Pattern* out) {
     Pattern p;
@@ -36,6 +36,34 @@ bool make_pattern(const std::string& name, Pattern* out) {
         // A short, loud note on every beat: transients and envelopes.
         p.loop_beats = 4;
         for (int i = 0; i < 4; ++i) p.notes.push_back({double(i), 0.1, 60, 1.0f});
+    } else if (name == "drums") {
+        // Two bars of a General MIDI groove: kick, snare and clap, closed and open hats (the closed hat after an
+        // open one is where a choke group shows), a crash at the top and a tom fill at the end.
+        enum { Kick = 36, Rim = 37, Snare = 38, Clap = 39, Hat = 42, LowTom = 45, OpenHat = 46, Crash = 49 };
+        p.loop_beats = 8;
+        auto hit = [&](double beat, int key, float vel) { p.notes.push_back({beat, 0.1, key, vel}); };
+        hit(0, Crash, 0.8f);
+        for (double b : {0.0, 1.5, 2.5, 4.0, 5.5, 6.75}) hit(b, Kick, b == 0.0 || b == 4.0 ? 1.0f : 0.85f);
+        for (double b : {1.0, 3.0, 5.0}) hit(b, Snare, 0.9f);
+        hit(7.0, Clap, 0.85f);
+        hit(7.0, Snare, 0.7f);
+        for (int i = 0; i < 16; ++i) {
+            const double b = i * 0.5;
+            if (b == 3.5 || b == 7.5) continue;
+            hit(b, Hat, i % 2 == 0 ? 0.75f : 0.5f);
+        }
+        hit(3.5, OpenHat, 0.75f);
+        hit(6.5, Rim, 0.7f);
+        hit(7.5, LowTom, 0.9f);
+        hit(7.75, LowTom, 0.75f);
+    } else if (name == "kit") {
+        // Each General MIDI drum note from 35 (acoustic bass drum) to 59 (ride 2), one per beat: hears every pad
+        // a drum plugin maps, and finds notes it doesn't.
+        p.loop_beats = 0;
+        for (int k = 35; k <= 59; ++k) {
+            p.notes.push_back({p.loop_beats, 0.1, k, 0.9f});
+            p.loop_beats += 1;
+        }
     } else if (name == "none") {
         p.loop_beats = 4;
     } else {
