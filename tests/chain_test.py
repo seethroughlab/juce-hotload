@@ -1,5 +1,5 @@
-"""Effects after the plugin (--then), what play remembers between runs, and the plugins' windows, on miniaudio's
-null device.
+"""Effects after the plugin (--then), the chain changed while it plays (commands on stdin), what play remembers
+between runs, and the plugins' windows, on miniaudio's null device.
 
 usage: chain_test.py <juce-hotload> <Test Sine.clap> <Test Sine v2.clap> <Test Gain.clap>
 """
@@ -216,6 +216,201 @@ if len(wins) == 2:
 # --no-window: none.
 rc, r, err, ev = play("--seconds", "1", "--then", GAIN, env=gui)
 check("--no-window opens none", rc == 0 and not of(ev, "window"), str(of(ev, "window")))
+
+
+
+# The chain changed while it plays, by commands typed on stdin. Each command is sent that many seconds after the
+# plugin starts playing. Effects are found by name in JUCE_HOTLOAD_PLUGIN_PATH: a folder of copies of the fixtures.
+PLUGINS = tempfile.mkdtemp(prefix="jhl-plugins-")
+shutil.copyfile(GAIN, os.path.join(PLUGINS, "Test Gain.clap"))
+shutil.copyfile(GAIN, os.path.join(PLUGINS, "Echo Gain.clap"))
+shutil.copyfile(SYNTH, os.path.join(PLUGINS, "Test Sine.clap"))
+shutil.copyfile(GAIN, os.path.join(PLUGINS, "Twin.clap"))
+open(os.path.join(PLUGINS, "Twin.vst3"), "wb").write(b"not a plugin")   # the same name in both formats
+TEST_GAIN = os.path.join(PLUGINS, "Test Gain.clap")
+
+
+def live(commands, *args, plugin=SYNTH, env=None, seconds=5, timeout=90, windows=False):
+    """Plays for `seconds`, typing each (at, line) of `commands` `at` seconds after it starts playing."""
+    e = dict(os.environ)
+    e["JUCE_HOTLOAD_PLUGIN_PATH"] = PLUGINS
+    e.update(env or {})
+    cmd = [APP, "play", plugin, "--null-device", "--json", "--pattern", "chord",
+           "--seconds", str(seconds), *args]
+    if not windows:
+        cmd.append("--no-window")
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         env=e)
+    out, playing = [], threading.Event()
+
+    def read():
+        for line in p.stdout:
+            out.append(line)
+            if '"event":"playing"' in line:
+                playing.set()
+
+    def write():
+        if not playing.wait(30):
+            return
+        t0 = time.monotonic()
+        for at, line in commands:
+            time.sleep(max(0.0, t0 + at - time.monotonic()))
+            try:
+                p.stdin.write(line + "\n")
+                p.stdin.flush()
+            except (BrokenPipeError, ValueError):
+                return
+
+    reader = threading.Thread(target=read, daemon=True)
+    writer = threading.Thread(target=write, daemon=True)
+    reader.start()
+    writer.start()
+    try:
+        p.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+    reader.join(5)
+    err = p.stderr.read()
+    ev = events("".join(out))
+    summary = next((x for x in reversed(ev) if x.get("event") == "summary"), {})
+    return p.returncode, summary, err, ev
+
+
+def ratios(ev, after=0.0, before=1e9):
+    """Each second's peak against the synth alone, for the seconds reported in (after, before]."""
+    return [round(x.get("peak", 0) / base_peak, 3) for x in of(ev, "stats") if after < x.get("t", 0) <= before]
+
+
+def near_all(values, want, tol=0.03):
+    return bool(values) and all(abs(v - want) < tol for v in values)
+
+
+def chains(ev):
+    return [[os.path.basename(x["path"]) for x in c["effects"]] for c in of(ev, "chain")]
+
+
+# chain lists; add mid-play halves the level, remove restores it, neither costs a late block.
+forget()
+rc, r, err, ev = live([(0.5, "chain"), (1.0, "add test gain"), (2.6, "chain"), (3.5, "remove 1"), (3.6, "chain")],
+                      seconds=6)
+added = of(ev, "effect_added")
+check("chain lists the effects (none yet)", chains(ev)[:1] == [[]], str(of(ev, "chain")))
+check("add finds an effect by name and adds it", rc == 0 and len(added) == 1 and added[0]["index"] == 1
+      and added[0]["path"] == TEST_GAIN, f"rc {rc}, {added}, {err.strip()[-300:]}")
+check("chain lists it", len(chains(ev)) == 3 and chains(ev)[1] == ["Test Gain.clap"]
+      and of(ev, "chain")[1]["effects"][0]["format"] == "CLAP", str(of(ev, "chain")))
+check("it is heard at once (gain 0.5)", near_all(ratios(ev, 2.2, 3.4), 0.5), str(ratios(ev)))
+check("remove takes it out", len(of(ev, "effect_removed")) == 1 and chains(ev)[2:] == [[]], str(chains(ev)))
+check("and the level is back", near_all(ratios(ev, 4.6), 1.0), str(ratios(ev)))
+check("adding and removing cost no late blocks", r.get("late", 1) == 0 and r.get("blocks", 0) > 900, str(r))
+
+# bypass toggles, with no late blocks.
+forget()
+rc, r, err, ev = live([(1.0, "bypass 1"), (3.5, "bypass 1")], "--then", GAIN, seconds=6)
+byp = [x.get("bypassed") for x in of(ev, "effect_bypass")]
+check("bypass toggles", byp == [True, False], str(of(ev, "effect_bypass")))
+check("bypassed, it is not heard", near_all(ratios(ev, 2.2, 3.4), 1.0), str(ratios(ev)))
+check("on again, it is", near_all(ratios(ev, 4.7), 0.5), str(ratios(ev)))
+check("bypassing costs no late blocks", r.get("late", 1) == 0, str(r))
+
+# move reorders; add POS puts it there.
+forget()
+rc, r, err, ev = live([(0.5, "add echo gain"), (1.0, "add 1 test gain"), (1.5, "chain"), (2.0, "move 1 2"),
+                       (2.5, "chain"), (3.0, "move 2 1"), (3.5, "chain")], seconds=4.5)
+check("add POS NAME adds it there", chains(ev)[:1] == [["Test Gain.clap", "Echo Gain.clap"]], str(chains(ev)))
+check("move reorders", chains(ev)[1:] == [["Echo Gain.clap", "Test Gain.clap"], ["Test Gain.clap", "Echo Gain.clap"]],
+      str(chains(ev)))
+check("both are heard (a quarter)", near_all(ratios(ev, 2.2), 0.25), str(ratios(ev)))
+check("moving costs no late blocks", r.get("late", 1) == 0, str(r))
+
+# Names that do not do: unknown, ambiguous, an instrument; the chain stays as it was.
+forget()
+rc, r, err, ev = live([(0.5, "add no such thing"), (0.8, "add gain"), (1.1, "add sine"), (1.4, "add twin"),
+                       (1.7, "remove 3"), (1.9, "bogus"), (2.1, "chain")], "--then", GAIN, seconds=3)
+errs = of(ev, "command_error")
+check("six commands refused", len(errs) == 6, str(errs))
+if len(errs) == 6:
+    check("an unknown name is an error", "No installed effect matches" in errs[0]["error"], str(errs[0]))
+    check("an ambiguous one lists the matches",
+          sorted(os.path.basename(m) for m in errs[1].get("matches", [])) == ["Echo Gain.clap", "Test Gain.clap"],
+          str(errs[1]))
+    check("an instrument is refused", "not an effect" in errs[2]["error"], str(errs[2]))
+    check("the same name in both formats: the VST3", "Twin.vst3" in errs[3]["error"], str(errs[3]))
+    check("a number not in the chain", "no effect 3" in errs[4]["error"], str(errs[4]))
+    check("an unknown command", "No command bogus" in errs[5]["error"], str(errs[5]))
+check("nothing changed", chains(ev) == [[os.path.basename(GAIN)]] and not of(ev, "effect_added"), str(chains(ev)))
+check("and it played on time", rc == 0 and r.get("late", 1) == 0, str(r))
+
+# The next run with no --then starts with the chain as it was left: order, bypass, state.
+forget()
+rc, r, err, ev = live([(0.5, "add test gain"), (1.0, "add echo gain"), (1.5, "bypass 2")], seconds=2.5,
+                      env={"JHL_TEST_GAIN_START": "0.25"})
+check("a run with chain changes", rc == 0 and len(of(ev, "effect_added")) == 2, str(of(ev, "effect_added")))
+rc, r, err, ev = live([(0.5, "chain")], seconds=2)
+fx = of(ev, "effect")
+check("the next run restores the chain", [os.path.basename(x["path"]) for x in fx] == ["Test Gain.clap",
+      "Echo Gain.clap"] and all(x.get("from") == "memory" and x["state"] == "restored" for x in fx), str(fx))
+check("with its bypass", [x["bypassed"] for x in of(ev, "chain")[0]["effects"]] == [False, True] if of(ev, "chain")
+      else False, str(of(ev, "chain")))
+check("and its state (gain 0.25)", near_all(ratios(ev, 1.2), 0.25), str(ratios(ev)))
+# --then replaces it.
+rc, r, err, ev = live([(0.5, "chain")], "--then", GAIN, seconds=2)
+check("--then replaces the remembered chain", chains(ev) == [[os.path.basename(GAIN)]], str(chains(ev)))
+check("and is heard alone (gain 0.5)", near_all(ratios(ev, 1.2), 0.5), str(ratios(ev)))
+rc, r, err, ev = live([(0.5, "chain")], seconds=1.5)
+check("which is remembered in turn", chains(ev) == [[os.path.basename(GAIN)]], str(chains(ev)))
+# All removed: the next run starts with none.
+rc, r, err, ev = live([(0.3, "remove 1")], seconds=1)
+rc, r, err, ev = live([(0.5, "chain")], seconds=1.5)
+check("an empty chain is remembered too", chains(ev) == [[]] and not of(ev, "effect"), str(chains(ev)))
+
+# Chain changes during and after a reload: the plugin is swapped, the chain carries on.
+shutil.copyfile(SYNTH, build)
+forget()
+threading.Thread(target=rebuild, args=(SYNTH2, 2.5), daemon=True).start()
+rc, r, err, ev = live([(2.6, "add test gain"), (3.0, "add echo gain"), (4.5, "remove 2"), (5.0, "chain")],
+                      "--settle", "300", plugin=build, seconds=7)
+check("a reload while the chain changes", rc == 0 and len(of(ev, "reloaded")) == 1 and len(of(ev, "effect_added")) == 2
+      and len(of(ev, "effect_removed")) == 1, f"rc {rc}, {[x.get('event') for x in ev]}")
+check("no late blocks", r.get("late", 1) == 0, f"{r}; late each second {[(x['t'], x['late']) for x in of(ev, 'stats')]}")
+check("the chain after it", chains(ev) == [["Test Gain.clap"]], str(chains(ev)))
+check("is heard after it", near_all(ratios(ev, 6.0), 0.5), str(ratios(ev)))
+
+# More adds and removes than there are slots: each removed effect's slot (and helper) is let go of.
+forget()
+rc, r, err, ev = live([(0.5, "add test gain\nremove 1\n" * 10 + "chain")], seconds=6)
+check("ten effects added and removed in turn", len(of(ev, "effect_added")) == 10 and len(of(ev, "effect_removed")) == 10
+      and chains(ev) == [[]], str(of(ev, "command_error")))
+check("with no late blocks", rc == 0 and r.get("late", 1) == 0, str(r))
+# And no more than eight at once.
+forget()
+rc, r, err, ev = live([(0.5, "add test gain\n" * 9 + "chain")], seconds=4)
+check("a ninth effect is refused", len(of(ev, "effect_added")) == 8 and len(of(ev, "command_error")) == 1
+      and [len(c) for c in chains(ev)] == [8], str(of(ev, "command_error")))
+
+# One bypassed for longer than the hang limit (3 s) is not taken for hung when it is on again. Several, on again
+# in one go, so the check comes right after the last.
+forget()
+rc, r, err, ev = live([(0.5, "bypass 1\nbypass 2\nbypass 3"), (4.5, "bypass 1\nbypass 2\nbypass 3")],
+                      "--then", GAIN, "--then", GAIN, "--then", GAIN, seconds=7)
+check("on again after a long bypass, not taken for hung", len(of(ev, "effect_bypass")) == 6
+      and not of(ev, "effect_hung") and near_all(ratios(ev, 5.8), 0.125), f"{of(ev, 'effect_hung')}, {ratios(ev)}")
+
+# open N opens one effect's window again, or brings it to the front.
+forget()
+rc, r, err, ev = live([(0.8, "open 1"), (1.2, "open 4")], "--then", GAIN, seconds=2, windows=True, env=gui)
+check("open N", len([w for w in of(ev, "window") if w["of"] == "effect"]) == 2
+      and [x["error"] for x in of(ev, "command_error")] == ["no effect 4"], str(of(ev, "window")))
+
+# quit (or q) ends play as Ctrl-C does, with the summary.
+t0 = time.monotonic()
+rc, r, err, ev = live([(0.5, "help"), (1.0, "q")], seconds=60)
+check("help lists the commands", bool(of(ev, "help")) and any("quit" in c for c in of(ev, "help")[0]["commands"]),
+      str(of(ev, "help")))
+check("q stops playing, with the summary", rc == 0 and bool(r) and time.monotonic() - t0 < 15,
+      f"rc {rc}, {time.monotonic() - t0:.1f} s, {r}")
+shutil.rmtree(PLUGINS, ignore_errors=True)
 
 shutil.rmtree(work, ignore_errors=True)
 shutil.rmtree(MEMORY, ignore_errors=True)

@@ -145,7 +145,7 @@ asked = [x for x in ev if x.get("event") == "groove"]
 r = next((x for x in ev if x.get("event") == "summary"), {})
 check("typed commands are understood", [x.get("pattern") for x in asked] == ["sparse", "waltz", None]
       and asked[2].get("tempo") == 180, str(asked))
-check("an unknown one is said", any(x.get("event") == "unknown_command" for x in ev))
+check("an unknown one is said", any(x.get("event") == "command_error" for x in ev))
 check("every change happened", r.get("pattern_changes") == 3, str(r))
 check("and the audio ran on", p.returncode == 0 and r.get("late", 999) <= r.get("blocks", 0) // 20, str(r))
 

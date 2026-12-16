@@ -52,7 +52,8 @@ else()
     target_compile_options(hotload_ipc PRIVATE -Wall -Wextra)
 endif()
 
-add_library(hotload_core STATIC src/discovery.cpp src/watch.cpp src/copies.cpp src/memory.cpp)
+add_library(hotload_core STATIC src/discovery.cpp src/watch.cpp src/copies.cpp src/memory.cpp
+    src/installed.cpp)
 target_include_directories(hotload_core PUBLIC src)
 target_link_libraries(hotload_core PUBLIC nlohmann_json::nlohmann_json)
 if(MSVC)

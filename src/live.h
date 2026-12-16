@@ -8,8 +8,10 @@
 // helper is then handed back (take_retired) to be stopped.
 //
 // Effects can follow the plugin: each in its own helper, each block passed from one to the next within the same
-// deadline. The chain is fixed when the host starts (effects are not reloaded); an effect that crashes or hangs is
-// bypassed.
+// deadline. Effects are not reloaded with the plugin. Each effect has a slot for as long as it is in the chain;
+// the order of the slots that play is changed by a handoff (set_chain): the control thread publishes the new
+// order, the audio thread takes it at a block boundary, fading out over a few milliseconds before and in after,
+// and hands back the slots it let go of (take_freed). An effect that crashes or hangs is bypassed at once.
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -59,13 +61,26 @@ class LiveHost {
 public:
     LiveHost();
     ~LiveHost();
-    // Opens the device and plays `first` (already attached by its helper), through the effects in `chain` (each
-    // attached too; at most kMaxEffects).
-    bool start(const LiveOptions& o, LiveTarget first, const std::vector<LiveTarget>& chain, std::string* error);
-    // Stops sending blocks to effect `i` of the chain, for good: the plugin's sound goes past it.
-    void bypass_effect(int i);
-    // Blocks effect `i` has answered in time, since start.
-    std::uint64_t effect_answered(int i) const;
+    // Opens the device and plays `first` (already attached by its helper). `slots` are the effects (each attached
+    // too; at most kMaxEffects), slot i being slots[i]; `order` the slots played, in turn.
+    bool start(const LiveOptions& o, LiveTarget first, const std::vector<LiveTarget>& slots,
+               const std::vector<int>& order, std::string* error);
+    // Stops sending blocks to the effect in `slot`, at once: the plugin's sound goes past it. For an effect that
+    // crashed or hangs; set_effect_bypass(slot, false) undoes it.
+    void bypass_effect(int slot);
+    void set_effect_bypass(int slot, bool bypassed);
+    // Blocks the effect in `slot` has answered in time, since it was put there.
+    std::uint64_t effect_answered(int slot) const;
+    // The slowest block of that effect since the last read, as a share of its block.
+    double take_effect_load(int slot);
+
+    // A new chain: the slots to play, in turn; `added` (by slot, empty audio for none) are the slots newly filled,
+    // `freed` (a bit per slot) those let go of. Returns false while an earlier change has not been taken yet.
+    bool set_chain(const std::vector<int>& order, const LiveTarget (&added)[kMaxEffects], std::uint32_t freed);
+    // Whether the last set_chain has been taken by the audio thread.
+    bool chain_applied() const;
+    // The slots the audio thread has let go of since the last call (a bit per slot): their helpers can be stopped.
+    std::uint32_t take_freed();
     void stop();
     // Swaps in another helper. Returns false if a swap is still under way.
     bool swap_to(LiveTarget next);
