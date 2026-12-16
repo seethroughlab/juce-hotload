@@ -34,6 +34,11 @@ helper**, **played live**, **reloaded on every build**, with **the plugin's wind
   `bass`, `climb` across the whole range, `hit` on every beat, or for drum plugins `drums`, a two-bar groove on
   General MIDI drum notes, and `kit`, every GM drum note in turn), with tempo and position for plugins that sync
   to the host. An effect gets a test signal (`pulse` on every beat, `sine`, `noise`).
+- **Has a library of drum grooves.** Two dozen of them, from sparse to dense, straight to swung, in 3, 4, 5 and 7,
+  all on eight core GM drum notes (`juce-hotload grooves` lists them). Start on one with `--pattern broken`, then
+  type while it plays, each followed by Enter: `]` next, `[` previous, `groove waltz`, `tempo 140` (kept for every
+  groove; `tempo auto` to undo), `vary` (each repeat a little different, with fills; or start with `--vary`). The
+  change lands on the next bar line.
 - **Opens the plugin's window.** The plugin's own editor opens in a window when `play` starts (`--no-window` to
   skip). Each new build's window opens where the last one was, at its size if the editor can resize. Closing it
   does not stop playing; a rebuild opens it again, or type `w` and Enter. The helper runs a real message loop on
@@ -68,6 +73,7 @@ blocks were on time, the slowest block as a share of its time, and the peak leve
 ```
 juce-hotload play path/to/your/project                     # its VST3, most recent configuration
 juce-hotload play path/to/your/project --plugin MySynth --format clap --config Debug --pattern arp
+juce-hotload play path/to/your/drums --pattern broken --vary
 juce-hotload play "path/to/My Effect.vst3" --input pulse   # one bundle, reloaded when it changes
 juce-hotload play path/to/your/project --then "/Library/Audio/Plug-Ins/VST3/Some Reverb.vst3"
 juce-hotload play path/to/your/project --then a.vst3 --then b.clap --no-window

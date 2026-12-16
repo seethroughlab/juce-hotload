@@ -9,10 +9,15 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <utility>
+#include <vector>
+#include <set>
 
 #include "copies.h"
 #include "discovery.h"
 #include "ipc.h"
+#include "groove_control.h"
+#include "grooves.h"
 #include "pattern.h"
 #include "watch.h"
 
@@ -346,7 +351,127 @@ void test_shared_audio() {
     CHECK(helper.block()->in[1][7] == 0.5f);
 }
 
+// Every groove is well formed, plays only the eight core drum notes, and varies without doubling a hit.
+void test_grooves() {
+    CHECK(check_grooves().empty());
+    if (!check_grooves().empty()) std::cerr << check_grooves() << "\n";
+    CHECK(grooves().size() >= 20);
+    const std::set<int> core = {36, 38, 39, 42, 45, 46, 49, 51};
+    for (const auto& g : grooves())
+        for (const bool vary : {false, true}) {
+            Pattern p, again;
+            CHECK(make_groove(g.name, vary, &p));
+            CHECK(make_groove(g.name, vary, &again));
+            CHECK(p.notes.size() == again.notes.size() && p.notes.size() > 4);
+            std::set<std::pair<int, long long>> seen;
+            for (const auto& n : p.notes) {
+                CHECK(core.count(n.key) == 1);
+                CHECK(n.beat >= 0 && n.beat < p.loop_beats);
+                CHECK(n.velocity > 0 && n.velocity <= 1);
+                if (!seen.insert({n.key, std::llround(n.beat * 1e6)}).second) {
+                    std::cerr << g.name << (vary ? " varied" : "") << ": key " << n.key << " twice at " << n.beat << "\n";
+                    CHECK(false);
+                }
+            }
+        }
+    CHECK(find_groove("WALTZ") >= 0);
+    CHECK(find_groove("walt") == find_groove("waltz"));
+    CHECK(find_groove("s") == -1);   // more than one
+    CHECK(find_groove("nothing") == -1);
+}
+
+// A change of groove lands on the bar line to the sample, ends held notes, and a change of tempo neither doubles nor
+// drops the beat it lands on.
+void test_change_at_bar() {
+    const double sr = 48000;
+    Sequencer s;
+    s.tempo = 97.3;
+    s.pattern.notes = {{0, 8, 60, 1.0f}, {0, 0.1, 36, 1.0f}, {1, 0.1, 36, 1.0f}, {2, 0.1, 36, 1.0f}, {3, 0.1, 36, 1.0f}};
+    s.pattern.loop_beats = 4;
+    s.pattern.notes[0].length = 3.9;
+    Pattern next;
+    next.beats_per_bar = 3;
+    next.loop_beats = 3;
+    next.notes = {{0, 0.1, 38, 1.0f}, {1, 0.1, 38, 1.0f}, {2, 0.1, 38, 1.0f}};
+    const std::int64_t bar = std::llround(4 * sr * 60 / 97.3);
+    std::vector<std::int64_t> kicks, snares;
+    std::int64_t pos = 0, changed = -1, tempo_at = -1;
+    bool asked = false, tempo_asked = false, sixty_on = false;
+    ScheduledEvent ev[kMaxEvents];
+    while (pos < 20 * 48000) {
+        if (pos > 48000 && changed < 0) asked = true;                       // in the middle of the first bar
+        if (changed >= 0 && pos > changed + 200000 && tempo_at < 0) tempo_asked = true;
+        const int n = 251;
+        int at = -1, m = 0;
+        if (asked && (at = s.next_bar(n, sr)) >= 0) {
+            m = s.advance(n, sr, ev, kMaxEvents, at, &next, 120);
+            changed = pos + at;
+            asked = false;
+        } else if (tempo_asked && (at = s.next_bar(n, sr)) >= 0) {
+            m = s.advance(n, sr, ev, kMaxEvents, at, nullptr, 60);
+            tempo_at = pos + at;
+            tempo_asked = false;
+        } else {
+            m = s.advance(n, sr, ev, kMaxEvents);
+        }
+        int last = 0;
+        for (int i = 0; i < m; ++i) {
+            CHECK(ev[i].frame >= last && ev[i].frame < n);
+            last = ev[i].frame;
+            if (ev[i].key == 60) sixty_on = ev[i].on;
+            if (ev[i].on && ev[i].key == 36) kicks.push_back(pos + ev[i].frame);
+            if (ev[i].on && ev[i].key == 38) snares.push_back(pos + ev[i].frame);
+        }
+        pos += n;
+    }
+    CHECK(changed == bar);
+    CHECK(kicks.size() == 4 && kicks.back() < bar);
+    CHECK(!sixty_on);
+    CHECK(!snares.empty() && snares[0] == changed);
+    CHECK(tempo_at > changed && (tempo_at - changed) % 72000 == 0);   // three beats at 120
+    for (size_t i = 1; i < snares.size(); ++i)
+        CHECK(snares[i] - snares[i - 1] == (snares[i - 1] >= tempo_at ? 48000 : 24000));
+
+    // A held note ends at the change, not later.
+    Sequencer h;
+    h.pattern.loop_beats = 8;
+    h.pattern.notes = {{0, 7, 60, 1.0f}};
+    h.tempo = 120;
+    (void)h.advance(90000, sr, ev, kMaxEvents);
+    CHECK(h.held[60] > 0);
+    Pattern silent;
+    const int at = h.next_bar(12000, sr);
+    CHECK(at == 6000);
+    const int m = h.advance(12000, sr, ev, kMaxEvents, at, &silent, 0);
+    CHECK(m == 1 && !ev[0].on && ev[0].key == 60 && ev[0].frame == 6000 && h.held[60] == 0);
+    CHECK(h.next_bar(64, sr) == 0);   // nothing playing: a change happens at once
+}
+
+void test_groove_commands() {
+    GrooveControl c("waltz", 0, false);
+    const int waltz = find_groove("waltz");
+    const auto& g = grooves();
+    auto next = c.handle("]\r");
+    CHECK(next.has_pattern && next.pattern.name == g[size_t(waltz) + 1].name && next.tempo == g[size_t(waltz) + 1].tempo);
+    CHECK(c.handle("[").pattern.name == "waltz");
+    CHECK(c.handle("tempo 133").tempo == 133);
+    CHECK(c.handle("groove broken").tempo == 133);
+    CHECK(c.handle("tempo auto").tempo == g[size_t(find_groove("broken"))].tempo);
+    CHECK(c.handle("vary").pattern.loop_beats == 64);
+    CHECK(c.handle("groove 1").pattern.name == g[0].name);
+    CHECK(c.handle("[").pattern.name == g.back().name);
+    CHECK(c.handle("]").pattern.name == g[0].name);
+    CHECK(c.handle("groove chord").pattern.name == "chord");
+    CHECK(!c.handle("groove nope").has_pattern);
+    CHECK(c.handle("tempo fast").tempo == 0);
+    CHECK(!c.handle("chain").handled);
+    CHECK(!c.handle("").handled);
+}
+
 int main() {
+    test_grooves();
+    test_change_at_bar();
+    test_groove_commands();
     test_pattern_schedule();
     test_shared_audio();
     test_build_copies();

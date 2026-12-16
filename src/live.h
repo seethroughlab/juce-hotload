@@ -76,6 +76,11 @@ public:
     std::string device_name() const;
     LiveStats take_stats();
 
+    // From the next bar, plays `pattern` (null: keep the current one) at `tempo` (<= 0: keep it). A change asked for
+    // before the last one has happened replaces it. Call from one thread.
+    void change_at_next_bar(const Pattern* pattern, double tempo);
+    std::uint64_t changes() const;   // how many have happened
+
     struct Impl;
 
 private:

@@ -16,10 +16,12 @@ struct PatternNote {
 struct Pattern {
     std::string name;
     double loop_beats = 4;
+    double beats_per_bar = 4;   // a change of pattern waits for the next bar
     std::vector<PatternNote> notes;
 };
 
-// "chord", "arp", "bass", "climb", "hit", "drums", "kit" or "none". Returns false when the name is unknown.
+// "chord", "arp", "bass", "climb", "hit", "drums", "kit", "none", or a groove's name (grooves.h). Returns false when
+// the name is unknown.
 // "drums" and "kit" play General MIDI drum notes (36 kick, 38 snare, 42 closed hat...), for drum plugins.
 bool make_pattern(const std::string& name, Pattern* out);
 const char* pattern_names();
@@ -37,5 +39,24 @@ struct ScheduledEvent {
 // or drop one at their boundary.
 int schedule(const Pattern& p, std::int64_t sample_pos, int frames, double sample_rate, double tempo,
              ScheduledEvent* out, int max);
+
+// Where the music is, and what plays: the audio thread's own. A change of pattern or tempo lands exactly on a bar
+// line, in the middle of a block if need be.
+struct Sequencer {
+    Pattern pattern;
+    double tempo = 120;
+    double beats = 0;          // the transport, which runs on through every change
+    std::int64_t frame = 0;    // samples since the pattern started
+    float held[128] = {};      // > 0 while the pattern holds that key
+
+    // The frame in the next `frames` where the current pattern's next bar starts (0 when nothing is playing), or -1.
+    int next_bar(int frames, double sample_rate) const;
+
+    // Writes the next `frames` of events and moves on. With `at` >= 0 (from next_bar), the change happens at that
+    // frame: held notes end, `next` (if any) is swapped in and starts from its beginning, and `next_tempo` (if > 0)
+    // takes over. The old pattern is left in `next`, so nothing is freed here.
+    int advance(int frames, double sample_rate, ScheduledEvent* out, int max, int at = -1, Pattern* next = nullptr,
+                double next_tempo = 0);
+};
 
 }   // namespace hotload

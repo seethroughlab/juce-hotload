@@ -20,6 +20,8 @@
 #include <iostream>
 #include <map>
 #include <string>
+#include <utility>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -37,6 +39,8 @@
 #include "ipc.h"
 #include "live.h"
 #include "memory.h"
+#include "groove_control.h"
+#include "grooves.h"
 #include "pattern.h"
 #include "session.h"
 #include "watch.h"
@@ -60,6 +64,8 @@ struct Options {
     std::string plugin;    // which plugin of a project with several
     std::string format;    // "vst3" or "clap"; empty: VST3 when there is one
     double tempo = 120;
+    bool tempo_set = false;   // otherwise a groove brings its own
+    bool vary = false;
     int block = 256;
     int rate = 48000;
     double seconds = 0;    // 0: until Ctrl-C
@@ -79,13 +85,18 @@ void usage() {
                  "                          [--null-device] [--json] [--then EFFECT.vst3|EFFECT.clap]... [--no-window]\n"
                  "    plays the plugin (through the effects), and swaps in each new build as it lands\n"
                  "    patterns: " << pattern_names() << "\n"
-                 "    inputs (for effects): silence, sine, noise, pulse\n";
+                 "    --vary: a groove changes a little on each repeat, with fills\n"
+                 "    while it plays, type: " << GrooveControl::help() << "\n"
+                 "    inputs (for effects): silence, sine, noise, pulse\n"
+                 "  juce-hotload grooves\n"
+                 "    lists the drum grooves\n";
 }
 
 bool parse(int argc, char** argv, Options* o) {
     if (argc < 2) return false;
     o->command = argv[1];
-    if (o->command != "targets" && o->command != "watch" && o->command != "play") return false;
+    if (o->command != "targets" && o->command != "watch" && o->command != "play" && o->command != "grooves")
+        return false;
     bool have_dir = false;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -102,7 +113,8 @@ bool parse(int argc, char** argv, Options* o) {
         else if (a == "--settle") { if (!next(&v)) return false; o->settle_ms = std::max(100, std::atoi(v.c_str())); }
         else if (a == "--pattern") { if (!next(&o->pattern)) return false; }
         else if (a == "--input") { if (!next(&o->input)) return false; }
-        else if (a == "--tempo") { if (!next(&v)) return false; o->tempo = std::clamp(std::atof(v.c_str()), 20.0, 400.0); }
+        else if (a == "--tempo") { if (!next(&v)) return false; o->tempo = std::clamp(std::atof(v.c_str()), 20.0, 400.0); o->tempo_set = true; }
+        else if (a == "--vary") o->vary = true;
         else if (a == "--block") { if (!next(&v)) return false; o->block = std::clamp(std::atoi(v.c_str()), 16, kMaxFrames); }
         else if (a == "--rate") { if (!next(&v)) return false; o->rate = std::clamp(std::atoi(v.c_str()), 8000, 384000); }
         else if (a == "--seconds") { if (!next(&v)) return false; o->seconds = std::max(0.0, std::atof(v.c_str())); }
@@ -393,6 +405,10 @@ int cmd_play(const Options& o) {
         std::cerr << "No pattern called " << o.pattern << ". Patterns: " << pattern_names() << "\n";
         return 64;
     }
+    if (const int g = o.pattern.empty() ? -1 : find_groove(o.pattern); g >= 0 && lo.pattern.name == grooves()[size_t(g)].name) {
+        make_groove(o.pattern, o.vary, &lo.pattern);
+        if (!o.tempo_set) lo.tempo = grooves()[size_t(g)].tempo;
+    }
     if (!o.input.empty() && !parse_source(o.input, &lo.source)) {
         std::cerr << "No input called " << o.input << ". Inputs: silence, sine, noise, pulse\n";
         return 64;
@@ -413,25 +429,37 @@ int cmd_play(const Options& o) {
             if (o.as_json || !n.text.empty()) say(o, n.event, n.text);
     };
 
-    // Typing w and Enter opens the windows again (the plugin's and the effects').
-    static std::atomic<bool> open_windows{false};
-    if (o.windows)
-        std::thread([] {
+    // Typed lines, read on their own thread and acted on in the loop below: w opens the windows again (the plugin's
+    // and the effects'), the rest choose the groove (groove_control.h).
+    struct Typed {
+        std::mutex lock;
+        std::vector<std::string> lines;
+        void add(std::string line) {
+            const std::lock_guard<std::mutex> g(lock);
+            lines.push_back(std::move(line));
+        }
+        std::vector<std::string> take() {
+            const std::lock_guard<std::mutex> g(lock);
+            return std::exchange(lines, {});
+        }
+    };
+    static Typed typed;
+    GrooveControl groove(o.pattern, o.tempo_set ? o.tempo : 0, o.vary);
+    std::thread([] {
 #ifdef _WIN32
             // Not through the C runtime: a thread blocked in its read holds stdin's lock, and exit waits for it.
             const HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
             char chunk[256];
             DWORD n = 0;
-            bool line_start = true;
+            std::string line;
             while (in && in != INVALID_HANDLE_VALUE && ReadFile(in, chunk, sizeof chunk, &n, nullptr) && n > 0)
                 for (DWORD i = 0; i < n; ++i) {
-                    if (line_start && (chunk[i] == 'w' || chunk[i] == 'W')) open_windows = true;
-                    line_start = chunk[i] == '\n';
+                    if (chunk[i] != '\n') line += chunk[i];
+                    else typed.add(std::exchange(line, {}));
                 }
 #else
             std::string line;
-            while (std::getline(std::cin, line))
-                if (!line.empty() && (line[0] == 'w' || line[0] == 'W')) open_windows = true;
+            while (std::getline(std::cin, line)) typed.add(line);
 #endif
         }).detach();
 
@@ -462,8 +490,8 @@ int cmd_play(const Options& o) {
     }
     if (session && !o.as_json)
         std::cout << "  on " << (o.null_device ? std::string("no device") : session->host().device_name()) << " at "
-                  << session->host().sample_rate() << " Hz, " << lo.block << "-frame blocks, " << o.tempo
-                  << " BPM. Rebuild to reload" << (o.seconds > 0 ? "" : "; Ctrl-C to stop") << "." << std::endl;
+                  << session->host().sample_rate() << " Hz, " << lo.block << "-frame blocks, " << lo.tempo
+                  << " BPM. Rebuild to reload" << (o.seconds > 0 ? "" : "; Ctrl-C to stop") << ".\n  Type: " << GrooveControl::help() << std::endl;
 
     const auto start = std::chrono::steady_clock::now();
     double peak = 0, worst = 0, overall_peak = 0, overall_worst = 0, last_line = 0;
@@ -508,7 +536,23 @@ int cmd_play(const Options& o) {
             continue;
         }
 
-        if (open_windows.exchange(false)) session->open_windows();
+        for (const auto& line : typed.take()) {
+            if (!line.empty() && (line[0] == 'w' || line[0] == 'W')) {
+                if (o.windows) session->open_windows();
+                continue;
+            }
+            const GrooveChange c = groove.handle(line);
+            if (!c.handled) {
+                if (line.find_first_not_of(" \t\r") != std::string::npos)
+                    say(o, {{"event", "unknown_command"}, {"line", line}},
+                        "Type: " + std::string(GrooveControl::help()) + (o.windows ? ", w (windows)" : ""));
+                continue;
+            }
+            if (c.has_pattern || c.tempo > 0)
+                session->host().change_at_next_bar(c.has_pattern ? &c.pattern : nullptr, c.tempo);
+            say(o, {{"event", "groove"}, {"pattern", c.has_pattern ? json(c.pattern.name) : json()},
+                    {"tempo", c.tempo > 0 ? json(c.tempo) : json()}, {"text", c.text}}, c.text);
+        }
         session->tick();
         tell(session->take_notices());
 
@@ -555,12 +599,13 @@ int cmd_play(const Options& o) {
     if (session)
         for (const auto& e : session->effects())
             effects.push_back({{"name", e.name}, {"loaded", e.run != nullptr}, {"bypassed", e.bypassed}});
+    const std::uint64_t changes = session ? session->host().changes() : 0;
     if (session) {
         session->stop();
         tell(session->take_notices());
     }
     if (o.as_json)
-        std::cout << json{{"event", "summary"}, {"blocks", s.blocks}, {"late", s.late}, {"swaps", s.swaps},
+        std::cout << json{{"event", "summary"}, {"blocks", s.blocks}, {"late", s.late}, {"swaps", s.swaps}, {"pattern_changes", changes},
                           {"reloads", reloads}, {"failed_reloads", failed_reloads}, {"crashed", crashed},
                           {"hung", hung}, {"peak", overall_peak}, {"slowest", overall_worst}, {"effects", effects}}
                          .dump()
@@ -576,6 +621,10 @@ int main(int argc, char** argv) {
     if (!parse(argc, argv, &o)) {
         usage();
         return 64;
+    }
+    if (o.command == "grooves") {
+        std::cout << GrooveControl::list() << std::endl;
+        return 0;
     }
     if (o.command == "play") return cmd_play(o);
     return o.command == "targets" ? cmd_targets(o) : cmd_watch(o);

@@ -88,7 +88,22 @@ struct LiveHost::Impl {
     std::int64_t sample_pos = 0;
     std::uint32_t noise = 12345;
     ScheduledEvent scratch[kMaxEvents];
-    float held_velocity[128] = {};   // > 0 while the pattern holds that key
+    Sequencer seq;
+    double block_tempo = 120;
+
+    // A change on its way to the audio thread, and the used ones on their way back to be freed.
+    struct Change {
+        Pattern pattern;
+        bool has_pattern = false;
+        double tempo = 0;
+    };
+    std::atomic<Change*> pending_change{nullptr};
+    std::atomic<Change*> spent[4] = {};
+    std::atomic<std::uint64_t> changes{0};
+
+    void free_spent() {
+        for (auto& s : spent) delete s.exchange(nullptr, std::memory_order_acq_rel);
+    }
     int fade_total = 0, fade_done = 0;
     bool timing_set = false;
     std::uint64_t cur_blocks = 0;
@@ -109,7 +124,7 @@ struct LiveHost::Impl {
     }
 
     float input_sample(std::int64_t pos) {
-        const double frames_per_beat = sr * 60.0 / o.tempo;
+        const double frames_per_beat = sr * 60.0 / block_tempo;
         switch (o.source) {
             case Source::Silence: return 0.0f;
             case Source::Sine: return 0.25f * static_cast<float>(std::sin(2.0 * 3.141592653589793 * 220.0 * double(pos) / sr));
@@ -144,7 +159,7 @@ struct LiveHost::Impl {
         b->num_events = static_cast<std::uint32_t>(count);
         b->frames = static_cast<std::uint32_t>(n);
         b->playing = 1;
-        b->tempo = o.tempo;
+        b->tempo = block_tempo;
         b->beats = beat0;
         b->sample_pos = sample_pos;
         b->inputs = static_cast<std::uint32_t>(s.t.inputs);
@@ -189,7 +204,7 @@ struct LiveHost::Impl {
         next.reset(swap_target);
         // The new build plays the notes being held now, so a held chord carries on through the swap.
         for (int k = 0; k < 128; ++k)
-            if (held_velocity[k] > 0) next.add_pending({0, 1, std::uint8_t(k), 0, 0, held_velocity[k]});
+            if (seq.held[k] > 0) next.add_pending({0, 1, std::uint8_t(k), 0, 0, seq.held[k]});
         fade_total = std::max(1, static_cast<int>(o.crossfade * sr));
         fade_done = 0;
     }
@@ -216,16 +231,28 @@ struct LiveHost::Impl {
         }
         const auto start = std::chrono::steady_clock::now();
         const auto until = start + std::chrono::nanoseconds(static_cast<std::int64_t>(o.deadline * 1e9 * frames / sr));
-        const double frames_per_beat = sr * 60.0 / o.tempo;
         double out_peak = 0;
         float input[kMaxFrames];
         float mix[2][kMaxFrames];
 
         for (int at = 0; at < frames;) {
             const int n = std::min(o.block, frames - at);
-            const double beat0 = double(sample_pos) / frames_per_beat;
-            const int ne = schedule(o.pattern, sample_pos, n, sr, o.tempo, scratch, kMaxEvents);
-            for (int i = 0; i < ne; ++i) held_velocity[scratch[i].key & 127] = scratch[i].on ? scratch[i].velocity : 0.0f;
+            const double beat0 = seq.beats;
+            block_tempo = seq.tempo;
+            Change* change = nullptr;
+            int bar = -1;
+            if (pending_change.load(std::memory_order_relaxed) && (bar = seq.next_bar(n, sr)) >= 0)
+                change = pending_change.exchange(nullptr, std::memory_order_acq_rel);
+            const int ne = change ? seq.advance(n, sr, scratch, kMaxEvents, bar,
+                                                change->has_pattern ? &change->pattern : nullptr, change->tempo)
+                                  : seq.advance(n, sr, scratch, kMaxEvents);
+            if (change) {
+                changes.fetch_add(1, std::memory_order_relaxed);
+                for (auto& s : spent) {
+                    Change* empty = nullptr;
+                    if (s.compare_exchange_strong(empty, change, std::memory_order_acq_rel)) break;
+                }
+            }
             for (int i = 0; i < n; ++i) input[i] = input_sample(sample_pos + i);
             const float* source[1] = {input};
 
@@ -313,6 +340,9 @@ bool LiveHost::start(const LiveOptions& o, LiveTarget first, const std::vector<L
     m.o.block = std::clamp(o.block, 16, kMaxFrames);
     m.cur.reset(first);
     m.next.reset({});
+    m.seq = Sequencer{};
+    m.seq.pattern = o.pattern;
+    m.seq.tempo = m.block_tempo = o.tempo;
     if (chain.size() > static_cast<size_t>(kMaxEffects)) {
         *error = "at most " + std::to_string(kMaxEffects) + " effects";
         return false;
@@ -359,6 +389,8 @@ void LiveHost::stop() {
     if (m.device_ok) ma_device_uninit(&m.device);
     if (m.context_ok) ma_context_uninit(&m.context);
     m.device_ok = m.context_ok = false;
+    m.free_spent();   // the audio thread is gone
+    delete m.pending_change.exchange(nullptr);
 }
 
 bool LiveHost::swap_to(LiveTarget next) {
@@ -394,6 +426,26 @@ int LiveHost::sample_rate() const { return static_cast<int>(impl_->sr); }
 std::string LiveHost::device_name() const {
     return impl_->device_ok ? std::string(impl_->device.playback.name) : std::string();
 }
+
+void LiveHost::change_at_next_bar(const Pattern* pattern, double tempo) {
+    impl_->free_spent();
+    auto* c = new Impl::Change;
+    if (pattern) c->pattern = *pattern;
+    c->has_pattern = pattern != nullptr;
+    c->tempo = tempo;
+    // One the audio thread has not taken yet is replaced; a pattern it carried still counts unless this has its own.
+    if (Impl::Change* old = impl_->pending_change.exchange(nullptr, std::memory_order_acq_rel)) {
+        if (!c->has_pattern && old->has_pattern) {
+            c->pattern = std::move(old->pattern);
+            c->has_pattern = true;
+        }
+        if (c->tempo <= 0) c->tempo = old->tempo;
+        delete old;
+    }
+    impl_->pending_change.store(c, std::memory_order_release);
+}
+
+std::uint64_t LiveHost::changes() const { return impl_->changes.load(std::memory_order_relaxed); }
 
 LiveStats LiveHost::take_stats() {
     auto& m = *impl_;

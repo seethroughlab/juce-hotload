@@ -132,5 +132,22 @@ reloads = [x for x in ev if x.get("event") == "reloaded"]
 check("a crash, then the next build plays", "crashed" in kinds and len(reloads) >= 1, str(kinds))
 shutil.rmtree(work, ignore_errors=True)
 
+# Typed while it plays: the groove changes at a bar line, without a late block or an answer missed.
+p = subprocess.Popen([APP, "play", SYNTH, "--null-device", "--json", "--seconds", "9", "--pattern", "dense"],
+                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+for wait, line in ((1.5, "]"), (2.5, "groove waltz"), (2.0, "tempo 180"), (0.2, "nonsense")):
+    time.sleep(wait)
+    p.stdin.write(line + "\n")
+    p.stdin.flush()
+out, _ = p.communicate(timeout=30)
+ev = events(out)
+asked = [x for x in ev if x.get("event") == "groove"]
+r = next((x for x in ev if x.get("event") == "summary"), {})
+check("typed commands are understood", [x.get("pattern") for x in asked] == ["sparse", "waltz", None]
+      and asked[2].get("tempo") == 180, str(asked))
+check("an unknown one is said", any(x.get("event") == "unknown_command" for x in ev))
+check("every change happened", r.get("pattern_changes") == 3, str(r))
+check("and the audio ran on", p.returncode == 0 and r.get("late", 999) <= r.get("blocks", 0) // 20, str(r))
+
 print("live tests passed" if failures == 0 else f"{failures} live test(s) failed")
 sys.exit(1 if failures else 0)

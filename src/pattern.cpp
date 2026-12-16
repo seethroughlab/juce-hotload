@@ -1,10 +1,14 @@
 #include "pattern.h"
 
+#include "grooves.h"
+
 #include <cmath>
+#include <cstdint>
+#include <utility>
 
 namespace hotload {
 
-const char* pattern_names() { return "chord, arp, bass, climb, hit, drums, kit, none"; }
+const char* pattern_names() { return "chord, arp, bass, climb, hit, drums, kit, none, or a groove (juce-hotload grooves)"; }
 
 bool make_pattern(const std::string& name, Pattern* out) {
     Pattern p;
@@ -67,7 +71,7 @@ bool make_pattern(const std::string& name, Pattern* out) {
     } else if (name == "none") {
         p.loop_beats = 4;
     } else {
-        return false;
+        return make_groove(name, false, out);
     }
     *out = std::move(p);
     return true;
@@ -105,6 +109,46 @@ int schedule(const Pattern& p, std::int64_t sample_pos, int frames, double sampl
         out[j + 1] = e;
     }
     return count;
+}
+
+int Sequencer::next_bar(int frames, double sample_rate) const {
+    if (pattern.notes.empty()) return 0;
+    const double fpb = sample_rate * 60.0 / tempo;
+    const double bar = pattern.beats_per_bar > 0 ? pattern.beats_per_bar : 4.0;
+    double k = std::floor(double(frame) / fpb / bar);
+    while (std::llround(k * bar * fpb) < frame) k += 1;
+    const std::int64_t f = std::llround(k * bar * fpb) - frame;
+    return f < frames ? static_cast<int>(f) : -1;
+}
+
+int Sequencer::advance(int frames, double sample_rate, ScheduledEvent* out, int max, int at, Pattern* next,
+                       double next_tempo) {
+    auto play = [&](int count, int from, int n) {
+        const int m = schedule(pattern, frame, n, sample_rate, tempo, out + count, max - count);
+        for (int i = count; i < count + m; ++i) {
+            out[i].frame += from;
+            held[out[i].key & 127] = out[i].on ? out[i].velocity : 0.0f;
+        }
+        frame += n;
+        beats += double(n) * tempo / (sample_rate * 60.0);
+        return count + m;
+    };
+    if (at < 0) return play(0, 0, frames);
+    int count = play(0, 0, at);
+    const double bar = pattern.beats_per_bar > 0 ? pattern.beats_per_bar : 4.0;
+    const double bar_beat = std::round(double(frame) * tempo / (sample_rate * 60.0) / bar) * bar;
+    if (next) {
+        for (int k = 0; k < 128 && count < max; ++k)
+            if (held[k] > 0) {
+                out[count++] = {at, false, k, 0.0f};
+                held[k] = 0;
+            }
+        std::swap(pattern, *next);
+        frame = 0;
+    }
+    if (next_tempo > 0) tempo = next_tempo;
+    if (!next) frame = std::llround(bar_beat * sample_rate * 60.0 / tempo);
+    return play(count, at, frames - at);
 }
 
 }   // namespace hotload
