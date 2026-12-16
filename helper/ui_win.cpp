@@ -233,7 +233,7 @@ void init() {
     c.style = CS_HREDRAW | CS_VREDRAW;
     c.lpfnWndProc = window_proc;
     c.hInstance = inst;
-    c.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    c.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512))   /* IDC_ARROW, wide whatever UNICODE is */;
     c.hbrBackground = reinterpret_cast<HBRUSH>(static_cast<INT_PTR>(COLOR_WINDOW + 1));
     c.lpszClassName = kWindowClass;
     RegisterClassExW(&c);
