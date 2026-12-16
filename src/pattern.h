@@ -19,7 +19,8 @@ struct Pattern {
     std::vector<PatternNote> notes;
 };
 
-// "chord", "arp", "bass", "climb", "hit" or "none". Empty when the name is unknown.
+// "chord", "arp", "bass", "climb", "hit", "drums", "kit" or "none". Returns false when the name is unknown.
+// "drums" and "kit" play General MIDI drum notes (36 kick, 38 snare, 42 closed hat...), for drum plugins.
 bool make_pattern(const std::string& name, Pattern* out);
 const char* pattern_names();
 

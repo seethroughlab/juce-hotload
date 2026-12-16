@@ -31,7 +31,8 @@ helper**, **played live**, **reloaded on every build**, with **the plugin's wind
 - **Plays it live.** `play` opens your sound card and runs the plugin in its helper, one block at a time through
   shared memory. The helper gets most of each block's time and no more: a late block plays as silence, and a
   crashed plugin is reported, while the app keeps running. An instrument plays a looping pattern (`chord`, `arp`,
-  `bass`, `climb` across the whole range, or `hit` on every beat), with tempo and position for plugins that sync
+  `bass`, `climb` across the whole range, `hit` on every beat, or for drum plugins `drums`, a two-bar groove on
+  General MIDI drum notes, and `kit`, every GM drum note in turn), with tempo and position for plugins that sync
   to the host. An effect gets a test signal (`pulse` on every beat, `sine`, `noise`).
 - **Opens the plugin's window.** The plugin's own editor opens in a window when `play` starts (`--no-window` to
   skip). Each new build's window opens where the last one was, at its size if the editor can resize. Closing it
