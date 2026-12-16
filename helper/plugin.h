@@ -33,6 +33,17 @@ struct PluginInfo {
     int params = 0;
 };
 
+// What the plugin's editor asks of the window it is in (main thread).
+class EditorListener {
+public:
+    virtual ~EditorListener() = default;
+    // The editor wants a content area of w x h. Returns true when the window took that size.
+    virtual bool editor_wants_size(int w, int h) = 0;
+    virtual void editor_resizable_changed(bool resizable) = 0;
+    // The editor went away on its own (a CLAP plugin's floating window, closed).
+    virtual void editor_closed() = 0;
+};
+
 class Plugin {
 public:
     virtual ~Plugin() = default;
@@ -46,6 +57,25 @@ public:
     // The whole state, as the plugin saves it (for VST3: component and controller, packed together).
     virtual bool save_state(std::vector<std::uint8_t>* out) = 0;
     virtual bool load_state(const std::vector<std::uint8_t>& in) = 0;
+
+    // The plugin's own editor, all on the main thread. The host makes it (editor_create), makes a window of the
+    // size it gives, puts it in the window's view (editor_attach), and later takes it down (editor_destroy).
+    virtual bool has_editor() { return false; }
+    virtual bool editor_create(EditorListener* listener, double scale, int* w, int* h, bool* resizable,
+                               std::string* error) {
+        (void)listener; (void)scale; (void)w; (void)h; (void)resizable;
+        if (error) *error = "the plugin has no editor";
+        return false;
+    }
+    // `parent` is an NSView* on macOS, an HWND on Windows.
+    virtual bool editor_attach(void* parent, std::string* error) { (void)parent; (void)error; return false; }
+    // The nearest size the editor can take to w x h (the user is resizing the window).
+    virtual void editor_constrain(int* w, int* h) { (void)w; (void)h; }
+    // The window's content area is now w x h.
+    virtual void editor_set_size(int w, int h) { (void)w; (void)h; }
+    // Windows: the display scale changed. Returns the editor's size at the new scale.
+    virtual bool editor_set_scale(double scale, int* w, int* h) { (void)scale; (void)w; (void)h; return false; }
+    virtual void editor_destroy() {}
 };
 
 // Loads the plugin in `bundle` (a .vst3 or .clap folder, or a single .vst3/.clap file). `id` picks one plugin when
