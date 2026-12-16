@@ -158,7 +158,9 @@ threading.Thread(target=rebuild, args=(SYNTH2, 2.5), daemon=True).start()
 rc, r, err, ev = play("--seconds", "6", "--settle", "300", "--then", GAIN, plugin=build,
                       env={"JHL_TEST_GAIN_START": "0.25"})
 stats = of(ev, "stats")
-check("a reload with an effect", rc == 0 and len(of(ev, "reloaded")) == 1 and r.get("late", 1) == 0, str(r))
+when = [(round(x.get("t", 0), 1), x.get("late")) for x in stats]   # each second's late blocks, and when it reloaded
+check("a reload with an effect", rc == 0 and len(of(ev, "reloaded")) == 1 and r.get("late", 1) == 0,
+      f"{r}; late each second {when}; reloaded at {[round(x.get('t', 0), 2) for x in of(ev, 'reloaded')]}")
 check("the effect is loaded once", len(of(ev, "effect")) == 1, str(of(ev, "effect")))
 check("and is still heard after the reload", bool(stats) and abs(stats[-1].get("peak", 0) / base_peak - 0.25) < 0.02,
       str([round(x.get("peak", 0), 3) for x in stats]))
