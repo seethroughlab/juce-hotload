@@ -39,6 +39,12 @@ helper**, **played live**, **reloaded on every build**, with **the plugin's wind
   type while it plays, each followed by Enter: `]` next, `[` previous, `groove waltz`, `tempo 140` (kept for every
   groove; `tempo auto` to undo), `vary` (each repeat a little different, with fills; or start with `--vary`). The
   change lands on the next bar line.
+- **Shows the chain and the notes.** `play` opens a page in your browser (served on this computer only): what feeds
+  your plugin, your plugin, the effects after it, and the notes going in. Add, bypass, move and remove effects,
+  choose the beat, and play drums from it. Everything on it is also a typed command. `--no-panel` leaves it out.
+- **Hears your keyboard and pads.** Notes from every MIDI device play on top of the beat (`groove none` for just
+  you); plug one in at any time. `midi` lists them, `midi 2` hears only that one, `midi off` none. Notes only for
+  now: no pitch bend, aftertouch or controllers.
 - **Opens the plugin's window.** The plugin's own editor opens in a window when `play` starts (`--no-window` to
   skip). Each new build's window opens where the last one was, at its size if the editor can resize. Closing it
   does not stop playing; a rebuild opens it again, or type `w` and Enter. The helper runs a real message loop on
@@ -132,7 +138,7 @@ so they need no third-party plugin and no sound card (the window tests open real
 
 ## Not yet
 
-MIDI from a keyboard, audio input for effects, `.mid` files as patterns, Projucer projects: see the design doc.
+An instrument before your effect, audio input for effects, `.mid` files as patterns, Projucer projects: see the design doc.
 
 ## Licence
 

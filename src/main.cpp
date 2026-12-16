@@ -44,6 +44,8 @@
 #include "memory.h"
 #include "groove_control.h"
 #include "grooves.h"
+#include "midi_in.h"
+#include "panel.h"
 #include "pattern.h"
 #include "session.h"
 #include "watch.h"
@@ -69,6 +71,8 @@ struct Options {
     double tempo = 120;
     bool tempo_set = false;   // otherwise a groove brings its own
     bool vary = false;
+    bool panel = true;        // the page that shows the chain
+    int panel_port = 0;       // any free one
     int block = 256;
     int rate = 48000;
     double seconds = 0;    // 0: until Ctrl-C
@@ -88,6 +92,7 @@ void usage() {
                  "                          [--null-device] [--json] [--then EFFECT.vst3|EFFECT.clap]... [--no-window]\n"
                  "    plays the plugin (through the effects), and swaps in each new build as it lands\n"
                  "    patterns: " << pattern_names() << "\n"
+                 "    a page in your browser shows the chain and the notes (--no-panel: none; --panel-port N)\n"
                  "    --vary: a groove changes a little on each repeat, with fills\n"
                  "    inputs (for effects): silence, sine, noise, pulse\n"
                  "    while it plays, type help and Enter for the commands: the groove, the tempo, the effects\n"
@@ -118,6 +123,8 @@ bool parse(int argc, char** argv, Options* o) {
         else if (a == "--input") { if (!next(&o->input)) return false; }
         else if (a == "--tempo") { if (!next(&v)) return false; o->tempo = std::clamp(std::atof(v.c_str()), 20.0, 400.0); o->tempo_set = true; }
         else if (a == "--vary") o->vary = true;
+        else if (a == "--no-panel") o->panel = false;
+        else if (a == "--panel-port") { if (!next(&v)) return false; o->panel_port = std::atoi(v.c_str()); }
         else if (a == "--block") { if (!next(&v)) return false; o->block = std::clamp(std::atoi(v.c_str()), 16, kMaxFrames); }
         else if (a == "--rate") { if (!next(&v)) return false; o->rate = std::clamp(std::atoi(v.c_str()), 8000, 384000); }
         else if (a == "--seconds") { if (!next(&v)) return false; o->seconds = std::max(0.0, std::atof(v.c_str())); }
@@ -364,7 +371,10 @@ bool pick_from_project(const Options& o, std::vector<Followed>* out) {
     return true;
 }
 
+std::string g_said;   // the last thing said, for the page
+
 void say(const Options& o, const json& event, const std::string& text) {
+    if (!text.empty()) g_said = text;
     if (o.as_json) std::cout << event.dump() << std::endl;
     else std::cout << text << std::endl;
 }
@@ -464,6 +474,24 @@ int cmd_play(const Options& o) {
 #endif
     }).detach();
     bool quit = false;
+    // Notes played by hand, from MIDI devices and the page, go to whatever is playing now.
+    struct Hands {
+        std::mutex lock;
+        LiveHost* host = nullptr;
+        void set(LiveHost* h) {
+            const std::lock_guard<std::mutex> g(lock);
+            host = h;
+        }
+        void note(bool on, int key, float velocity) {
+            const std::lock_guard<std::mutex> g(lock);
+            if (host) host->play_note(on, key, velocity);
+        }
+    } hands;
+    MidiIn midi([&hands](bool on, int key, float velocity) { hands.note(on, key, velocity); });
+    std::string pattern_name = lo.pattern.name;
+    json playing_info;
+    int reloads = 0;
+    std::uint64_t late_seen = 0;
     GrooveControl groove(o.pattern, o.tempo_set ? o.tempo : 0, o.vary);
 
     auto command_error = [&](const std::string& line, const std::string& error, const json& matches = nullptr) {
@@ -498,6 +526,7 @@ int cmd_play(const Options& o) {
                 "] or [            the next or previous drum groove, from the next bar",
                 "groove NAME       that groove (or its number); grooves lists them",
                 "tempo BPM         that tempo for every groove; tempo auto: each brings its own",
+                "midi              the MIDI devices; midi N hears only that one, midi all, midi off",
                 "vary              each repeat a little different, on or off",
                 "chain             the effects, in order",
                 "add NAME          an installed effect (part of its name, or its full path) at the end",
@@ -515,7 +544,23 @@ int cmd_play(const Options& o) {
             return;
         }
         if (!session) return command_error(line, "nothing is playing yet");
+        if (cmd == "midi") {
+            if (args.size() == 1 && args[0] == "off") midi.none();
+            else if (args.size() == 1 && args[0] == "all") midi.all();
+            else if (args.size() == 1 && !midi.only(int(number(args[0])) - 1))
+                return command_error(line, "No MIDI device " + args[0] + "; type midi for the list");
+            json list = json::array();
+            std::string text;
+            for (const auto& d : midi.devices()) {
+                list.push_back({{"name", d.name}, {"on", d.on}});
+                text += (text.empty() ? "" : "\n") + std::string("  ") + std::to_string(list.size()) + "  " + d.name +
+                        (d.on ? "  (on)" : "  (off)");
+            }
+            say(o, {{"event", "midi"}, {"devices", list}}, text.empty() ? "No MIDI devices found." : "MIDI devices:\n" + text);
+            return;
+        }
         if (const GrooveChange c = groove.handle(line); c.handled) {
+            if (c.has_pattern) pattern_name = c.pattern.name;
             if (c.has_pattern || c.tempo > 0)
                 session->host().change_at_next_bar(c.has_pattern ? &c.pattern : nullptr, c.tempo);
             say(o, {{"event", "groove"}, {"pattern", c.has_pattern ? json(c.pattern.name) : json()},
@@ -602,12 +647,68 @@ int cmd_play(const Options& o) {
             return false;
         }
         const bool instrument = rep.info.value("instrument", false);
+        hands.set(&session->host());
+        playing_info = rep.info;
+        pattern_name = session->options().pattern.name;
         say(o, {{"event", "playing"}, {"build", utf8(f.bundle)}, {"info", rep.info}, {"seconds", rep.seconds}},
             "Playing " + f.label + ": " + describe(rep) + (instrument ? ", pattern " : ", input ") +
                 (instrument ? session->options().pattern.name : source_name(session->options().source)) + ".");
         tell(notices);
         return true;
     };
+
+    Panel panel;
+    const auto publish = [&] {
+        json st = {{"message", g_said}, {"pattern", pattern_name}, {"vary", groove.varied()}, {"reloads", 0}};
+        json grooves_list = json::array(), devices = json::array(), notes = json::array();
+        for (const auto& g : grooves()) grooves_list.push_back({{"name", g.name}, {"feel", g.feel}, {"tempo", g.tempo}});
+        for (const auto& d : midi.devices()) devices.push_back({{"name", d.name}, {"on", d.on}});
+        if (session) {
+            const bool instrument = playing_info.value("instrument", false);
+            for (const auto& n : session->host().played())
+                notes.push_back({n.number, n.key, std::round(double(n.velocity) * 100) / 100, n.live});
+            st["plugin"] = playing_info;
+            st["source"] = !instrument ? std::string(source_name(session->options().source))
+                           : pattern_name == "none" ? std::string("MIDI only") : pattern_name;
+            st["effects"] = session->chain_json()["effects"];
+            st["beats"] = session->host().beats();
+            st["tempo"] = session->host().tempo();
+            st["device"] = o.null_device ? std::string("No sound card") : session->host().device_name();
+            st["reloads"] = reloads;
+            st["late"] = late_seen;
+        }
+        st["grooves"] = grooves_list;
+        st["midi"] = devices;
+        st["notes"] = notes;
+        panel.publish(st.dump(-1, ' ', false, json::error_handler_t::replace));
+    };
+    if (o.panel) {
+        const bool up = panel.start(
+            o.panel_port,
+            [](std::string line) {
+                const std::lock_guard<std::mutex> lock(lines_mutex);
+                lines.push_back(std::move(line));
+            },
+            [&hands](int key, float velocity) {
+                hands.note(true, key, velocity);
+                std::this_thread::sleep_for(std::chrono::milliseconds(120));
+                hands.note(false, key, 0);
+            },
+            [] {
+                json list = json::array();
+                for (const auto& p : list_installed())
+                    list.push_back({{"name", utf8(p.stem())}, {"path", utf8(p)},
+                                    {"format", p.extension() == ".clap" ? "CLAP" : "VST3"}});
+                return list.dump(-1, ' ', false, json::error_handler_t::replace);
+            });
+        if (up) {
+            publish();
+            say(o, {{"event", "panel"}, {"url", panel.url()}}, "The chain is at " + panel.url());
+            if (o.windows && !o.as_json) panel.open();
+        } else {
+            say(o, {{"event", "panel_failed"}}, "The page that shows the chain could not start.");
+        }
+    }
 
     if (first) {
         if (!begin(*first) && followed.size() == 1 && o.seconds > 0) return 1;
@@ -622,12 +723,24 @@ int cmd_play(const Options& o) {
     const auto start = std::chrono::steady_clock::now();
     double peak = 0, worst = 0, overall_peak = 0, overall_worst = 0, last_line = 0;
     bool hung = false;
-    int reloads = 0, failed_reloads = 0;
+    int failed_reloads = 0;
     auto last_answer = std::chrono::steady_clock::now();
     std::uint64_t last_current = 0;
     LiveStats s;
     while (!g_interrupted && !quit) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(o.interval_ms < 250 ? o.interval_ms : 250));
+        if (o.panel) {
+            // The page wants fresher news than the rest of this loop needs.
+            const auto wake = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+            for (auto at = wake - std::chrono::milliseconds(200); at <= wake; at += std::chrono::milliseconds(50)) {
+                std::this_thread::sleep_until(at);
+                publish();
+                const std::lock_guard<std::mutex> lock(lines_mutex);
+                if (!lines.empty()) break;
+            }
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(o.interval_ms < 250 ? o.interval_ms : 250));
+        }
+        midi.tick();
         const auto now = std::chrono::steady_clock::now();
         const double t = std::chrono::duration<double>(now - start).count();
 
@@ -644,6 +757,7 @@ int cmd_play(const Options& o) {
             const auto notices = session->take_notices();
             if (rep.ok) {
                 ++reloads;
+                playing_info = rep.info;
                 hung = false;
                 last_answer = now;
                 say(o, {{"event", "reloaded"}, {"build", utf8(f.bundle)}, {"info", rep.info}, {"state", rep.state},
@@ -679,6 +793,7 @@ int cmd_play(const Options& o) {
         overall_peak = std::max(overall_peak, now_stats.peak);
         overall_worst = std::max(overall_worst, now_stats.worst_load);
         s = now_stats;
+        late_seen = s.late;
 
         // A live helper that has answered nothing in time for 3 s is stuck, or its plugin is far too slow.
         const bool crashed = session->current() && session->current()->crashed;
@@ -718,6 +833,7 @@ int cmd_play(const Options& o) {
             effects.push_back(
                 {{"name", e.name}, {"loaded", e.run != nullptr}, {"bypassed", e.bypassed || e.failed}});
     const std::uint64_t changes = session ? session->host().changes() : 0;
+    hands.set(nullptr);
     if (session) {
         session->stop();
         tell(session->take_notices());

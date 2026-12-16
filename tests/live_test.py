@@ -10,6 +10,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 
 APP, SYNTH, SYNTH2 = sys.argv[1], sys.argv[2], sys.argv[3]
 failures = 0
@@ -148,6 +150,44 @@ check("typed commands are understood", [x.get("pattern") for x in asked] == ["sp
 check("an unknown one is said", any(x.get("event") == "command_error" for x in ev))
 check("every change happened", r.get("pattern_changes") == 3, str(r))
 check("and the audio ran on", p.returncode == 0 and r.get("late", 999) <= r.get("blocks", 0) // 20, str(r))
+
+# The page: its state, notes played from it, the same commands, and nobody else's requests.
+p = subprocess.Popen([APP, "play", SYNTH, "--null-device", "--json", "--no-window", "--seconds", "8", "--pattern", "none"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+url = None
+for line in p.stdout:
+    ev = events(line)
+    if ev and ev[0].get("event") == "panel":
+        url = ev[0]["url"]
+    if ev and ev[0].get("event") == "playing":
+        break
+
+
+def ask(path, body=None, headers=None):
+    req = urllib.request.Request(url + path, data=body.encode() if body is not None else None, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, ""
+
+
+check("the page is served", url and "<canvas" in ask("")[1], str(url))
+mine = {"X-Hotload": "1"}
+check("a command without its header is refused", ask("command", "quit")[0] == 403)
+check("another host name is refused", ask("state", headers={"Host": "example.com"})[0] == 403)
+check("a note can be played", ask("note", "64", mine)[0] == 200)
+time.sleep(0.5)
+state = json.loads(ask("state")[1])
+check("and is shown as played by hand", [n[1:] for n in state["notes"]] == [[64, 0.9, True]], str(state["notes"]))
+check("the plugin and the pattern are shown", state["plugin"]["instrument"] and state["pattern"] == "none", str(state)[:300])
+ask("command", "groove waltz", mine)
+time.sleep(1)
+check("a command from the page works", json.loads(ask("state")[1])["pattern"] == "waltz")
+ask("command", "quit", mine)
+out, _ = p.communicate(timeout=20)
+r = next((x for x in events(out) if x.get("event") == "summary"), {})
+check("the played note was heard", p.returncode == 0 and r.get("peak", 0) > 0.1, str(r))
 
 print("live tests passed" if failures == 0 else f"{failures} live test(s) failed")
 sys.exit(1 if failures else 0)

@@ -1,0 +1,28 @@
+#pragma once
+// The page `play` opens: the chain, the notes going in, and the grooves. A small web server on this computer only
+// (127.0.0.1); the page shows the state the main loop publishes and sends back the same commands one can type.
+#include <functional>
+#include <memory>
+#include <string>
+
+namespace hotload {
+
+class Panel {
+public:
+    Panel();
+    ~Panel();
+    // `command` gets a typed line, `note` a key pressed on the page, `plugins` answers with the installed plugins
+    // (JSON). All are called on the server's threads. `port` 0 takes any free one.
+    bool start(int port, std::function<void(std::string)> command, std::function<void(int key, float velocity)> note,
+               std::function<std::string()> plugins);
+    void publish(std::string state);
+    std::string url() const;
+    void open() const;   // in the user's browser
+
+    struct Impl;
+
+private:
+    std::unique_ptr<Impl> impl_;
+};
+
+}   // namespace hotload

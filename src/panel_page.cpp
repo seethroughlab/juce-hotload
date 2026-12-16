@@ -1,0 +1,92 @@
+namespace hotload {
+
+extern const char* const kPanelPage;
+const char* const kPanelPage = R"PAGE(<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>juce-hotload</title><style>
+:root{--bg:#d9d9d5;--card:#fff;--ink:#151514;--dim:#5c5c57;--line:#a9a9a3;--mine:#ffe600;--live:#c8321a}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 "Helvetica Neue",Arial,sans-serif}
+header,section{padding:18px 28px}header{display:flex;gap:24px;align-items:baseline;flex-wrap:wrap}
+h1{font-size:30px;line-height:1.05;margin:0}h2{font-size:16px;margin:0 0 10px}
+#bar{margin-left:auto;font-variant-numeric:tabular-nums}
+button,input{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:4px;min-height:36px;padding:4px 12px}
+button{cursor:pointer}button:hover{border-color:var(--ink)}:focus-visible{outline:3px solid #0a58ca;outline-offset:1px}
+#chain{display:flex;align-items:stretch;gap:0;overflow-x:auto;padding:4px 2px 12px}
+.wire{flex:0 0 22px;align-self:center;height:3px;background:var(--ink)}
+.box{flex:1 1 180px;min-width:180px;max-width:240px;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:14px;display:flex;flex-direction:column;gap:8px}
+.box b{font-size:17px;line-height:1.15;overflow-wrap:anywhere}.box small,.dim{color:var(--dim);font-size:14px}
+.mine{background:var(--mine);border:2px solid var(--ink)}.off{opacity:.62;border-style:dashed}
+.row{display:flex;gap:6px;flex-wrap:wrap;margin-top:auto}.row button{padding:2px 9px;font-size:14px}
+canvas{display:block;width:100%;height:190px;background:var(--card);border:1px solid var(--line);border-radius:6px}
+.bits{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px}
+.on{background:var(--ink);color:#fff;border-color:var(--ink)}
+#grooves{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:6px}
+#grooves button{text-align:left;padding:8px 12px}#grooves small{display:block;font-size:13px;opacity:.75}
+#say{position:sticky;bottom:0;background:var(--ink);color:#fff;padding:10px 28px;white-space:pre-line;min-height:44px}
+dialog{border:2px solid var(--ink);border-radius:8px;width:min(560px,92vw);padding:18px}
+#found{max-height:50vh;overflow:auto;margin-top:10px;display:grid;gap:4px}#found button{text-align:left}
+</style></head><body>
+<header><h1 id="name">Waiting for the plugin</h1><span class="dim" id="info"></span><span id="bar"></span></header>
+<section><h2>Chain</h2><div id="chain"></div></section>
+<section><h2>Notes going in</h2><canvas id="roll" aria-label="Notes of the last eight seconds"></canvas>
+<div class="bits"><span class="dim">MIDI devices</span><span id="devices" class="bits" style="margin:0"></span></div>
+<div class="bits" id="pads"><span class="dim">Play a drum</span></div></section>
+<section><h2>Beat</h2><div class="bits" style="margin:0 0 12px"><label for="bpm">Tempo</label>
+<input id="bpm" type="number" min="20" max="400" style="width:90px"><button id="auto">Each groove's own</button>
+<button id="vary">Vary</button><button id="silent">No beat (play it yourself)</button></div><div id="grooves"></div></section>
+<div id="say" role="status"></div>
+<dialog id="pick"><label for="q">Add an installed effect</label><br><input id="q" placeholder="Search" style="width:100%;margin-top:8px"><div id="found"></div>
+<div class="bits"><button id="close">Cancel</button></div></dialog>
+)PAGE" R"PAGE(<script>{
+const $=i=>document.getElementById(i),el=(t,p={},...k)=>{const e=Object.assign(document.createElement(t),p);e.append(...k);return e};
+const post=(u,b)=>fetch(u,{method:'POST',headers:{'X-Hotload':'1'},body:b}).catch(()=>{});
+const cmd=c=>post('/command',c);
+let S={},notes=[],last=-1,drawn='',plugins=null,lost=false;
+const DR={36:'kick',38:'snare',39:'clap',42:'hat',46:'open hat',45:'tom',49:'crash',51:'ride'};
+for(const k in DR)$('pads').append(el('button',{textContent:DR[k],onpointerdown:()=>post('/note',k),onkeydown:e=>{if(e.key==='Enter'||e.key===' ')post('/note',k)}}));
+const wire=()=>el('div',{className:'wire'});
+const b=(t,c,l)=>{const x=el('button',{textContent:t,onclick:()=>cmd(c)});x.setAttribute('aria-label',l||t);return x};
+function chain(){
+ const c=$('chain'),key=JSON.stringify([S.plugin,S.source,S.effects?.map(e=>[e.name,e.bypassed,e.failed])]);
+ if(key===drawn)return;drawn=key;c.replaceChildren();
+ c.append(el('div',{className:'box'},el('small',{textContent:S.plugin?.instrument===false?'Test signal':'Notes'}),el('b',{textContent:S.source||''})),wire());
+ c.append(el('div',{className:'box mine'},el('small',{textContent:'Your plugin, reloads on every build',style:'color:inherit'}),el('b',{textContent:S.plugin?.name||'No build yet'}),el('div',{className:'row'},b('Open windows','w'))));
+ (S.effects||[]).forEach((e,i)=>{const n=i+1;c.append(wire(),el('div',{className:'box'+(e.bypassed||e.failed?' off':'')},
+  el('small',{textContent:e.failed?'Crashed or hung, skipped':e.bypassed?'Bypassed':'Effect '+n}),el('b',{textContent:e.name}),
+  el('div',{className:'row'},b('Open','open '+n,'Open '+e.name),b(e.bypassed?'Turn on':'Bypass','bypass '+n),
+   ...(i?[b('◀',`move ${n} ${n-1}`,'Move '+e.name+' earlier')]:[]),...(n<S.effects.length?[b('▶',`move ${n} ${n+1}`,'Move '+e.name+' later')]:[]),b('Remove','remove '+n))))});
+ c.append(wire(),el('button',{textContent:'+ Add effect',style:'flex:none;align-self:center;min-height:64px',onclick:pick}),wire(),
+  el('div',{className:'box',style:'flex:0 0 130px;min-width:0'},el('small',{textContent:'Out'}),el('b',{textContent:S.device||'Speakers'})));
+}
+async function pick(){$('pick').showModal();$('q').value='';$('q').focus();if(!plugins)plugins=await(await fetch('/plugins')).json();found()}
+function found(){const q=$('q').value.toLowerCase();$('found').replaceChildren(...plugins.filter(p=>p.name.toLowerCase().includes(q)).map(p=>
+ el('button',{onclick:()=>{cmd(`add ${(S.effects?.length||0)+1} ${p.path}`);$('pick').close()}},p.name+' ',el('small',{className:'dim',textContent:p.format}))))}
+$('q').oninput=()=>plugins&&found();$('close').onclick=()=>$('pick').close();
+$('auto').onclick=()=>cmd('tempo auto');$('vary').onclick=()=>cmd('vary');$('silent').onclick=()=>cmd('groove none');
+$('bpm').onchange=e=>cmd('tempo '+e.target.value);
+let dk='';function devices(){const d=S.midi||[],k=JSON.stringify(d);if(k===dk)return;dk=k;
+ $('devices').replaceChildren(...(d.length?[...d.map((x,i)=>el('button',{textContent:x.name+(x.on?' (on)':''),className:x.on?'on':'',onclick:()=>cmd('midi '+(i+1))})),b('All','midi all'),b('None','midi off')]:['none found; plug one in']))}
+function grooves(){const g=$('grooves');if(!g.children.length)for(const x of S.grooves||[])g.append(el('button',{onclick:()=>cmd('groove '+x.name)},x.name,el('small',{textContent:x.tempo+' BPM, '+x.feel})));
+ (S.grooves||[]).forEach((x,i)=>g.children[i].classList.toggle('on',x.name===S.pattern));$('vary').classList.toggle('on',!!S.vary);$('silent').classList.toggle('on',S.pattern==='none')}
+async function poll(){
+ try{const r=await fetch('/state');S=await r.json();if(lost){last=-1;lost=false;drawn=''}
+  const t=performance.now();if(last<0)last=S.notes?.at(-1)?.[0]||0;for(const n of S.notes||[])if(n[0]>last){last=n[0];notes.push({t,key:n[1],v:n[2],live:n[3]})}
+  $('name').textContent=S.plugin?.name||'Waiting for the plugin';
+  $('info').textContent=S.plugin?`${S.plugin.format} ${S.plugin.version||''}, ${S.late||0} late blocks, ${S.reloads||0} reloads`:'';
+  $('bar').textContent=S.tempo?`${+S.tempo.toFixed(1)} BPM, beat ${Math.floor(S.beats)+1}`:'';
+  if(document.activeElement!==$('bpm')&&S.tempo)$('bpm').value=+S.tempo.toFixed(1);
+  $('say').textContent=S.message||'';chain();devices();grooves();
+ }catch{if(!lost){lost=true;$('say').textContent='juce-hotload has stopped. Start play again to continue.'}}
+ setTimeout(poll,60)}
+function draw(){const c=$('roll'),w=c.clientWidth,h=c.clientHeight,d=devicePixelRatio||1;if(c.width!==Math.round(w*d)||c.height!==Math.round(h*d)){c.width=Math.round(w*d);c.height=Math.round(h*d)}
+ const g=c.getContext('2d'),now=performance.now(),span=8000;g.setTransform(d,0,0,d,0,0);g.clearRect(0,0,w,h);
+ notes=notes.filter(n=>now-n.t<span);const keys=[...new Set([...(S.plugin?.instrument===false?[]:Object.keys(DR).map(Number)),...notes.map(n=>n.key)])].sort((a,b)=>a-b);
+ const rh=h/Math.max(1,keys.length),lab=92;g.font='13px Helvetica Neue,Arial';g.textBaseline='middle';
+ keys.forEach((k,i)=>{const y=h-(i+.5)*rh;g.fillStyle='#e6e6e2';g.fillRect(lab,y,w,1);if(rh>=12){g.fillStyle='#5c5c57';g.fillText(`${k} ${DR[k]||''}`,8,y)}});
+ for(const n of notes){const x=w-8-(now-n.t)/span*(w-lab-8),y=h-(keys.indexOf(n.key)+.5)*rh,s=Math.min(rh*.8,20)*(.45+.55*n.v);g.fillStyle=n.live?'#c8321a':'#151514';g.fillRect(x-3,y-s/2,6,s)}
+ requestAnimationFrame(draw)}
+poll();draw();
+}</script></body></html>)PAGE";
+
+}   // namespace hotload

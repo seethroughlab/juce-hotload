@@ -28,7 +28,109 @@ struct Def {
     int steps_per_beat;
     double swing;   // 0.5 is straight; 0.66 puts every second step on the triplet
     std::vector<Line> lines;
+    void (*build)(Pattern*) = nullptr;   // written out in code instead of lines; `bars` long, and never varied
+    int bars = 0;
 };
+
+// Sixteen bars that never settle: ratchets, rolls that speed up and slow down, drop-outs, a half-time lurch, and a
+// phrase five sixteenths long that walks across the bar lines.
+void build_bonkers(Pattern* p) {
+    auto hit = [p](double beat, int key, float v, double length = 0.1) {
+        for (auto& n : p->notes)
+            if (n.key == key && std::fabs(n.beat - beat) < 1e-4) {
+                n.velocity = std::max(n.velocity, v);
+                return;
+            }
+        p->notes.push_back({beat, length, key, v});
+    };
+    // `n` hits over `length` beats, from velocity a to b. curve < 1 speeds up, > 1 slows down.
+    auto roll = [&](double beat, double length, int n, int key, float a, float b, double curve = 1.0) {
+        for (int i = 0; i < n; ++i) {
+            const double at = std::pow(double(i) / n, curve), next = std::pow(double(i + 1) / n, curve);
+            hit(beat + at * length, key, a + (b - a) * float(i) / float(std::max(1, n - 1)),
+                std::min(0.1, 0.8 * (next - at) * length));
+        }
+    };
+    auto hats = [&](double bar, double from, double to) {
+        for (double b = from; b < to - 1e-9; b += 0.5) {
+            hit(bar + b, Hat, 0.75f);
+            hit(bar + b + 0.25, Hat, 0.4f);
+        }
+    };
+    auto brk = [&](double b) {
+        for (double k : {0.0, 0.5, 2.5, 2.75}) hit(b + k, Kick, k == 0 ? 1.0f : 0.85f);
+        hit(b + 1, Snare, 1.0f);
+        hit(b + 3, Snare, 1.0f);
+        for (double g : {1.75, 2.25, 3.75}) hit(b + g, Snare, 0.4f);
+    };
+    double b = 0;   // 1-2: the break, so there is something to lose
+    hit(b, Crash, 1.0f);
+    brk(b); hats(b, 0, 4);
+    b = 4;
+    brk(b); hats(b, 0, 3);
+    roll(b + 3, 1, 12, Hat, 0.4f, 0.9f);
+    hit(b + 3.5, Clap, 0.9f);
+    b = 8;   // 3: kicks that ratchet
+    hit(b, Kick, 1.0f); hit(b + 1, Snare, 1.0f); hit(b + 3, Snare, 1.0f); hit(b + 1.5, Open, 0.8f);
+    roll(b + 2, 0.5, 4, Kick, 0.7f, 1.0f);
+    roll(b + 3.5, 0.5, 6, Kick, 0.6f, 1.0f);
+    hats(b, 0, 2);
+    b = 12;   // 4: one snare roll, speeding up
+    hit(b, Kick, 1.0f); hit(b + 0.75, Kick, 0.8f); hit(b, Clap, 0.8f);
+    roll(b + 1, 3, 28, Snare, 0.3f, 1.0f, 0.55);
+    b = 16;   // 5: threes against fours
+    hit(b, Crash, 1.0f);
+    for (int i = 0; i < 6; ++i) hit(b + i * 0.75, i % 2 ? int(Snare) : int(Kick), 1.0f);
+    roll(b, 4, 24, Hat, 0.7f, 0.5f);
+    b = 20;   // 6: snare and tom trade triplets
+    hit(b, Kick, 1.0f); hit(b + 1, Snare, 1.0f); hit(b + 1.5, Kick, 0.9f);
+    for (int i = 0; i < 12; ++i) hit(b + 2 + i / 6.0, (i / 3) % 2 ? int(Tom) : int(Snare), 0.6f + 0.4f * float(i % 3 == 0));
+    b = 24;   // 7: machine gun
+    roll(b, 1, 8, Kick, 1.0f, 0.7f);
+    hit(b + 1, Snare, 1.0f); hit(b + 1, Clap, 1.0f);
+    roll(b + 2, 0.5, 6, Kick, 0.8f, 1.0f);
+    roll(b + 2.5, 0.5, 8, Hat, 0.9f, 0.4f);
+    hit(b + 3, Snare, 1.0f); hit(b + 3.5, Open, 1.0f);
+    b = 28;   // 8: the floor goes
+    hit(b, Kick, 1.0f); hit(b, Crash, 0.9f); hit(b + 1.5, Clap, 1.0f);
+    roll(b + 3, 1, 20, Hat, 0.2f, 1.0f, 0.6);
+    for (b = 32; b < 40; b += 4) {   // 9-10: half-time, enormous
+        hit(b, Kick, 1.0f); hit(b + 0.75, Kick, 0.8f); hit(b + 2, Snare, 1.0f); hit(b + 2, Clap, 1.0f);
+        hit(b + 2.75, Kick, 0.9f); hit(b + 3.25, Kick, 0.9f);
+        for (int i = 0; i < 4; ++i) hit(b + i, Ride, 0.8f);
+        roll(b + (b < 34 ? 3 : 1), 1, 5, Hat, 0.9f, 0.5f);
+        roll(b + (b < 34 ? 1 : 3), 0.5, 7, Tom, 0.5f, 1.0f);
+    }
+    hit(32, Crash, 1.0f);
+    for (int i = 0; i < 6; ++i) {   // 11-12: a phrase of five sixteenths, over the bar lines
+        b = 40 + i * 1.25;
+        hit(b, Kick, 1.0f); hit(b + 0.25, Hat, 0.7f); hit(b + 0.5, Snare, 1.0f);
+        hit(b + 0.75, Hat, 0.7f); hit(b + 1.0, i % 2 ? int(Tom) : int(Open), 0.8f);
+    }
+    roll(47.5, 0.5, 5, Snare, 0.6f, 1.0f);
+    for (b = 48; b < 56; b += 4) {   // 13-14: everything at once
+        const char* line = b < 50 ? "KKSKKSKTKSKKSTSK" : "KSKKSKTTKKSKSSKS";
+        for (int i = 0; i < 16; ++i)
+            hit(b + i * 0.25, line[i] == 'K' ? int(Kick) : line[i] == 'S' ? int(Snare) : int(Tom), i % 4 == 0 ? 1.0f : 0.8f);
+        roll(b, 4, 32, Hat, 0.8f, 0.5f);
+        hit(b + 1, Clap, 1.0f);
+        hit(b + 3, Clap, 1.0f);
+    }
+    hit(48, Crash, 1.0f);
+    b = 56;   // 15: the needle sticks, twice as fast each beat
+    for (int i = 0; i < 4; ++i) {
+        const int n = 2 << i;
+        roll(b + i, 1, n, Kick, i < 2 ? 1.0f : 0.6f, i < 2 ? 0.9f : 0.5f);
+        // The last two beats alternate kick and snare rather than stacking them.
+        roll(b + i + (i >= 2 ? 0.5 / n : 0.0), 1, n, Snare, 0.5f, 0.65f);
+    }
+    b = 60;   // 16: a hole, then a roll running down, and a pickup
+    hit(b, Crash, 1.0f);
+    hit(b, Kick, 1.0f);
+    roll(b + 1, 2, 18, Snare, 1.0f, 0.5f, 1.8);
+    for (int i = 0; i < 3; ++i) hit(b + 3 + i / 3.0, Kick, 0.8f + 0.1f * float(i));
+    hit(b + 3 + 2 / 3.0, Tom, 1.0f);
+}
 
 const std::vector<Def>& defs() {
     static const std::vector<Def> d = {
@@ -105,6 +207,8 @@ const std::vector<Def>& defs() {
         {"fills", "a plain groove with a tom fill at the end of every bar", 104, 4, 4, 0.5,
          {{Kick, "X.....x.X.......|X.....x.X......."}, {Snare, "....X.......X...|....X.......xxX."},
           {Hat, "x.x.x.x.x.x.....|x.x.x.x.x.x....."}, {Tom, "............xxxx|..............xx"}}},
+        {"bonkers", "sixteen bars that never settle: ratchets, rolls, drop-outs, a half-time lurch", 170, 4, 4, 0.5,
+         {}, build_bonkers, 16},
     };
     return d;
 }
@@ -190,6 +294,7 @@ void add_groove(const Def& d, Pattern* p, double offset, std::uint32_t* seed, bo
 }
 
 double length_of(const Def& d) {
+    if (d.build) return d.bars * d.beats_per_bar;
     int steps = 0;
     for (const auto& line : d.lines) steps = std::max(steps, int(clean(line.steps).size()));
     return double(steps) / d.steps_per_beat;
@@ -244,9 +349,10 @@ bool make_groove(const std::string& name, bool vary, Pattern* out) {
     p.name = d.name;
     p.beats_per_bar = d.beats_per_bar;
     const double one = length_of(d);
-    const int repeats = vary ? 8 : 1;
+    const int repeats = vary && !d.build ? 8 : 1;
     std::uint32_t seed = 0x9e3779b9u ^ std::uint32_t(i * 2654435761u);
-    for (int r = 0; r < repeats; ++r) add_groove(d, &p, r * one, &seed, vary, r);
+    if (d.build) d.build(&p);
+    else for (int r = 0; r < repeats; ++r) add_groove(d, &p, r * one, &seed, vary, r);
     p.loop_beats = one * repeats;
     std::sort(p.notes.begin(), p.notes.end(), [](const PatternNote& a, const PatternNote& b) { return a.beat < b.beat; });
     *out = std::move(p);

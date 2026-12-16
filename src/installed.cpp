@@ -129,4 +129,13 @@ std::vector<fs::path> find_installed(const std::string& query) {
     return found;
 }
 
+std::vector<fs::path> list_installed() {
+    std::vector<fs::path> all;
+    for (const auto& dir : plugin_folders()) scan(dir, 3, &all);
+    std::sort(all.begin(), all.end(), [](const fs::path& a, const fs::path& b) {
+        return lower(utf8(a.filename())) < lower(utf8(b.filename()));
+    });
+    return all;
+}
+
 }   // namespace hotload

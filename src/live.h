@@ -96,6 +96,20 @@ public:
     void change_at_next_bar(const Pattern* pattern, double tempo);
     std::uint64_t changes() const;   // how many have happened
 
+    // A note played by hand, on top of the pattern, heard from the next block. From any thread.
+    void play_note(bool on, int key, float velocity);
+
+    // What went into the plugin lately: the last note-ons, oldest first, and where the beat is.
+    struct PlayedNote {
+        std::uint64_t number = 0;   // counts up from 1
+        int key = 0;
+        float velocity = 0;
+        bool live = false;          // by hand, not from the pattern
+    };
+    std::vector<PlayedNote> played() const;
+    double beats() const;
+    double tempo() const;
+
     struct Impl;
 
 private:

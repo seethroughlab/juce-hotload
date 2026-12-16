@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -103,6 +104,43 @@ struct LiveHost::Impl {
     std::atomic<Change*> pending_change{nullptr};
     std::atomic<Change*> spent[4] = {};
     std::atomic<std::uint64_t> changes{0};
+
+    // Notes played by hand, on their way to the audio thread (one reader; writers take the lock).
+    static constexpr std::uint32_t kLive = 256;
+    ScheduledEvent live_notes[kLive];
+    std::atomic<std::uint32_t> live_in{0}, live_out{0};
+    std::mutex live_lock;
+    float live_held[128] = {};
+
+    // The last note-ons, for showing: number << 32 | live << 16 | key << 8 | velocity.
+    static constexpr std::uint64_t kPlayed = 128;
+    std::atomic<std::uint64_t> played[kPlayed] = {};
+    std::uint64_t played_count = 0;
+    std::atomic<double> now_beats{0}, now_tempo{0};
+
+    void show(const ScheduledEvent& e, bool live) {
+        if (!e.on) return;
+        const std::uint64_t n = ++played_count;
+        played[n % kPlayed].store(n << 32 | std::uint64_t(live) << 16 | std::uint64_t(e.key & 127) << 8 |
+                                      std::uint64_t(std::clamp(e.velocity, 0.0f, 1.0f) * 127.0f),
+                                  std::memory_order_relaxed);
+    }
+
+    // Puts the hand-played notes in front of the pattern's `ne` events, at the start of the block.
+    int add_live(int ne) {
+        const std::uint32_t from = live_out.load(std::memory_order_relaxed);
+        const std::uint32_t waiting = live_in.load(std::memory_order_acquire) - from;
+        const int n = std::min(static_cast<int>(waiting), kMaxEvents - ne);
+        if (n <= 0) return ne;
+        for (int i = ne - 1; i >= 0; --i) scratch[i + n] = scratch[i];
+        for (int i = 0; i < n; ++i) {
+            scratch[i] = live_notes[(from + std::uint32_t(i)) % kLive];
+            live_held[scratch[i].key & 127] = scratch[i].on ? scratch[i].velocity : 0.0f;
+            show(scratch[i], true);
+        }
+        live_out.store(from + std::uint32_t(n), std::memory_order_release);
+        return ne + n;
+    }
 
     void free_spent() {
         for (auto& s : spent) delete s.exchange(nullptr, std::memory_order_acq_rel);
@@ -231,7 +269,8 @@ struct LiveHost::Impl {
         next.reset(swap_target);
         // The new build plays the notes being held now, so a held chord carries on through the swap.
         for (int k = 0; k < 128; ++k)
-            if (seq.held[k] > 0) next.add_pending({0, 1, std::uint8_t(k), 0, 0, seq.held[k]});
+            if (const float v = std::max(seq.held[k], live_held[k]); v > 0)
+                next.add_pending({0, 1, std::uint8_t(k), 0, 0, v});
         fade_total = std::max(1, static_cast<int>(o.crossfade * sr));
         fade_done = 0;
     }
@@ -270,7 +309,7 @@ struct LiveHost::Impl {
             int bar = -1;
             if (pending_change.load(std::memory_order_relaxed) && (bar = seq.next_bar(n, sr)) >= 0)
                 bar_change = pending_change.exchange(nullptr, std::memory_order_acq_rel);
-            const int ne = bar_change ? seq.advance(n, sr, scratch, kMaxEvents, bar,
+            int ne = bar_change ? seq.advance(n, sr, scratch, kMaxEvents, bar,
                                                 bar_change->has_pattern ? &bar_change->pattern : nullptr, bar_change->tempo)
                                   : seq.advance(n, sr, scratch, kMaxEvents);
             if (bar_change) {
@@ -280,6 +319,10 @@ struct LiveHost::Impl {
                     if (s.compare_exchange_strong(empty, bar_change, std::memory_order_acq_rel)) break;
                 }
             }
+            for (int i = 0; i < ne; ++i) show(scratch[i], false);
+            ne = add_live(ne);
+            now_beats.store(seq.beats, std::memory_order_relaxed);
+            now_tempo.store(seq.tempo, std::memory_order_relaxed);
             for (int i = 0; i < n; ++i) input[i] = input_sample(sample_pos + i);
             const float* source[1] = {input};
 
@@ -535,6 +578,26 @@ void LiveHost::change_at_next_bar(const Pattern* pattern, double tempo) {
     }
     impl_->pending_change.store(c, std::memory_order_release);
 }
+
+void LiveHost::play_note(bool on, int key, float velocity) {
+    auto& m = *impl_;
+    const std::lock_guard<std::mutex> g(m.live_lock);
+    const std::uint32_t at = m.live_in.load(std::memory_order_relaxed);
+    if (at - m.live_out.load(std::memory_order_acquire) >= Impl::kLive) return;   // nobody is listening
+    m.live_notes[at % Impl::kLive] = {0, on, key & 127, velocity};
+    m.live_in.store(at + 1, std::memory_order_release);
+}
+
+std::vector<LiveHost::PlayedNote> LiveHost::played() const {
+    std::vector<PlayedNote> out;
+    for (const auto& p : impl_->played)
+        if (const std::uint64_t v = p.load(std::memory_order_relaxed))
+            out.push_back({v >> 32, int(v >> 8 & 127), float(v & 127) / 127.0f, (v >> 16 & 1) != 0});
+    std::sort(out.begin(), out.end(), [](const PlayedNote& a, const PlayedNote& b) { return a.number < b.number; });
+    return out;
+}
+double LiveHost::beats() const { return impl_->now_beats.load(std::memory_order_relaxed); }
+double LiveHost::tempo() const { return impl_->now_tempo.load(std::memory_order_relaxed); }
 
 std::uint64_t LiveHost::changes() const { return impl_->changes.load(std::memory_order_relaxed); }
 

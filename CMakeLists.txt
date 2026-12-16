@@ -39,6 +39,13 @@ FetchContent_Declare(miniaudio
     SOURCE_SUBDIR _no_miniaudio_cmake)
 FetchContent_MakeAvailable(miniaudio)
 
+# cpp-httplib (MIT): the local page that shows the chain.
+FetchContent_Declare(httplib
+    URL https://github.com/yhirose/cpp-httplib/archive/refs/tags/v0.68.0.tar.gz
+    SOURCE_SUBDIR _no_httplib_cmake)
+FetchContent_MakeAvailable(httplib)
+find_package(Threads REQUIRED)
+
 # The shared-memory audio path, used by both the app and the helper.
 add_library(hotload_ipc STATIC src/ipc.cpp)
 target_include_directories(hotload_ipc PUBLIC src)
@@ -98,7 +105,20 @@ else()
     target_compile_options(hotload_live PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
 endif()
 
+add_library(hotload_panel STATIC src/panel.cpp src/panel_page.cpp src/midi_in.cpp)
+target_include_directories(hotload_panel PUBLIC src)
+target_include_directories(hotload_panel SYSTEM PRIVATE ${httplib_SOURCE_DIR})
+target_compile_features(hotload_panel PUBLIC cxx_std_20)
+target_link_libraries(hotload_panel PRIVATE Threads::Threads)
+if(APPLE)
+    target_link_libraries(hotload_panel PRIVATE "-framework CoreMIDI" "-framework CoreFoundation")
+elseif(WIN32)
+    target_compile_options(hotload_panel PRIVATE /utf-8)
+    target_link_libraries(hotload_panel PRIVATE winmm shell32 ws2_32)
+endif()
+
 add_executable(juce-hotload src/main.cpp)
+target_link_libraries(juce-hotload PRIVATE hotload_panel)
 target_link_libraries(juce-hotload PRIVATE hotload_live)
 add_dependencies(juce-hotload juce-hotload-helper)
 

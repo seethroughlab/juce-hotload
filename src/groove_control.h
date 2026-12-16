@@ -22,6 +22,8 @@ public:
 
     GrooveChange handle(const std::string& line);
 
+    bool varied() const { return vary_; }
+
     static std::string list(int current = -1);
     static const char* help();
 
