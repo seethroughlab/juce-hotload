@@ -521,8 +521,26 @@ int main() {
     // stdin is read on its own thread; each line runs on the main thread. The end of stdin (the app is gone)
     // ends the helper. The thread is left blocked in its read when the helper quits by command.
     std::thread([] {
+#ifdef _WIN32
+        // Straight from the pipe, not through the C runtime: a thread blocked in the runtime's read holds stdin's
+        // lock, and the runtime's exit waits for that lock.
+        const HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+        std::string buf;
+        char chunk[4096];
+        DWORD n = 0;
+        while (ReadFile(in, chunk, sizeof chunk, &n, nullptr) && n > 0) {
+            buf.append(chunk, n);
+            for (size_t nl; (nl = buf.find('\n')) != std::string::npos;) {
+                std::string line = buf.substr(0, nl);
+                buf.erase(0, nl + 1);
+                ui::post([line] { handle(line); });
+            }
+        }
+        if (!buf.empty()) ui::post([buf] { handle(buf); });
+#else
         std::string line;
         while (std::getline(std::cin, line)) ui::post([line] { handle(line); });
+#endif
         ui::post([] { finish(); });
     }).detach();
     ui::run();

@@ -25,6 +25,12 @@
 
 #include <nlohmann/json.hpp>
 
+#ifdef _WIN32
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
 #include "copies.h"
 #include "discovery.h"
 #include "helper_process.h"
@@ -411,9 +417,22 @@ int cmd_play(const Options& o) {
     static std::atomic<bool> open_windows{false};
     if (o.windows)
         std::thread([] {
+#ifdef _WIN32
+            // Not through the C runtime: a thread blocked in its read holds stdin's lock, and exit waits for it.
+            const HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+            char chunk[256];
+            DWORD n = 0;
+            bool line_start = true;
+            while (in && in != INVALID_HANDLE_VALUE && ReadFile(in, chunk, sizeof chunk, &n, nullptr) && n > 0)
+                for (DWORD i = 0; i < n; ++i) {
+                    if (line_start && (chunk[i] == 'w' || chunk[i] == 'W')) open_windows = true;
+                    line_start = chunk[i] == '\n';
+                }
+#else
             std::string line;
             while (std::getline(std::cin, line))
                 if (!line.empty() && (line[0] == 'w' || line[0] == 'W')) open_windows = true;
+#endif
         }).detach();
 
     // Starts the session on its first build; the pattern and input default by what the plugin is.

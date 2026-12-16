@@ -234,7 +234,7 @@ void init() {
     c.lpfnWndProc = window_proc;
     c.hInstance = inst;
     c.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    c.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    c.hbrBackground = reinterpret_cast<HBRUSH>(static_cast<INT_PTR>(COLOR_WINDOW + 1));
     c.lpszClassName = kWindowClass;
     RegisterClassExW(&c);
 }
