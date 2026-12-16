@@ -57,6 +57,12 @@ rc, r, err, _ = play("--seconds", "1", env={"JHL_TEST_SLOW_MS": "20"})
 check("slow plugin: late blocks, no hang", rc == 0 and r.get("late", 0) > 20, f"rc {rc}, {r}")
 
 # A plugin that crashes: the app notices and says so.
+# The helper's audio thread starts after the app has sent its first block: that block must still be answered.
+rc, r, err, ev = play("--seconds", "2", env={"JHL_TEST_LIVE_START_MS": "60"})
+stats = [x for x in ev if x.get("event") == "stats"]
+check("a late-starting audio thread still plays", rc == 0 and not r.get("hung") and r.get("blocks", 0) > 200
+      and bool(stats) and stats[-1].get("peak", 0) > 0.1, str(r))
+
 rc, r, err, ev = play("--seconds", "3", env={"JHL_TEST_CRASH_AFTER": "50"})
 check("crash is reported", rc == 3 and r.get("crashed") is True and any(x.get("event") == "crashed" for x in ev),
       f"rc {rc}, {r}")

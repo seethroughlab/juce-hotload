@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cmath>
 #include <cstdint>
 #include <cctype>
@@ -212,6 +213,9 @@ bool parent_alive() {
 }
 
 void live_loop(Plugin* plugin, Live* live, int sample_rate, int block) {
+    // Test hook: start the audio thread late, as a slow machine might, after the app has sent its first block.
+    if (const char* ms = std::getenv("JHL_TEST_LIVE_START_MS"))
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(ms)));
     make_audio_thread(double(block) / sample_rate);
     ShmBlock* b = live->audio.block();
     const int nin = std::min<int>(plugin->info().inputs, kMaxChannels);
@@ -225,7 +229,9 @@ void live_loop(Plugin* plugin, Live* live, int sample_rate, int block) {
     std::vector<NoteEvent> notes;
     notes.reserve(kMaxEvents);
     Transport t;
-    std::uint32_t seen = b->request.load(std::memory_order_acquire);
+    // Start from the last block answered, not the last one asked for: the app may send its first block before this
+    // thread runs (it does once attach has replied), and that block must still be answered.
+    std::uint32_t seen = b->done.load(std::memory_order_acquire);
     while (!live->stop.load() && b->quit.load(std::memory_order_acquire) == 0) {
         if (!live->audio.wait_helper_side(seen, 100'000'000)) {
             if (!parent_alive()) break;
