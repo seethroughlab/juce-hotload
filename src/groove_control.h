@@ -26,6 +26,7 @@ public:
     GrooveChange other(const Pattern& p, double tempo);
 
     bool varied() const { return vary_; }
+    double fixed_tempo() const { return fixed_tempo_; }   // 0: each groove brings its own
 
     static std::string list(int current = -1);
     static const char* help();

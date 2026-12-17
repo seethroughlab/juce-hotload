@@ -129,6 +129,23 @@ if(APPLE)
     target_link_libraries(juce-hotload-window PRIVATE "-framework Cocoa" "-framework WebKit"
         "-Wl,-sectcreate,__TEXT,__info_plist,${CMAKE_CURRENT_SOURCE_DIR}/window/Info.plist")
     add_dependencies(juce-hotload juce-hotload-window)
+
+    # juce-hotload.app: the same window as an app of its own, with the engine and the helper inside.
+    set(JUCE_HOTLOAD_SIGN_IDENTITY "-" CACHE STRING "Who signs juce-hotload.app (- : ad hoc, for this Mac only)")
+    add_executable(juce-hotload-app MACOSX_BUNDLE window/main.mm window/icon.icns)
+    set_source_files_properties(window/icon.icns PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+    set_target_properties(juce-hotload-app PROPERTIES OUTPUT_NAME juce-hotload
+        MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/window/App.plist.in)
+    target_compile_options(juce-hotload-app PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(juce-hotload-app PRIVATE "-framework Cocoa" "-framework WebKit")
+    set(app $<TARGET_BUNDLE_DIR:juce-hotload-app>)
+    add_custom_target(juce-hotload-bundle ALL
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${app}/Contents/Helpers
+        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:juce-hotload> $<TARGET_FILE:juce-hotload-helper> ${app}/Contents/Helpers
+        COMMAND codesign --force -s ${JUCE_HOTLOAD_SIGN_IDENTITY} ${app}/Contents/Helpers/juce-hotload-helper
+        COMMAND codesign --force -s ${JUCE_HOTLOAD_SIGN_IDENTITY} ${app}/Contents/Helpers/juce-hotload
+        COMMAND codesign --force -s ${JUCE_HOTLOAD_SIGN_IDENTITY} ${app}
+        DEPENDS juce-hotload juce-hotload-helper juce-hotload-app VERBATIM)
 endif()
 
 include(CTest)

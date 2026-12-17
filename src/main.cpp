@@ -77,6 +77,7 @@ struct Options {
     std::string midi_file;    // --midi
     bool fresh = false;       // nothing remembered
     bool panel = true;        // the controls
+    bool attached = false;    // ends when stdin closes: whoever started it is gone
     bool browser = false;     // in the browser, not in a window of their own
     int panel_port = 0;       // any free one
     int block = 256;
@@ -135,6 +136,7 @@ bool parse(int argc, char** argv, Options* o) {
         else if (a == "--instrument") { if (!next(&v)) return false; o->instrument = v; }
         else if (a == "--midi") { if (!next(&v)) return false; o->midi_file = v; }
         else if (a == "--fresh") o->fresh = true;
+        else if (a == "--attached") o->attached = true;
         else if (a == "--browser") o->browser = true;
         else if (a == "--no-panel") o->panel = false;
         else if (a == "--panel-port") { if (!next(&v)) return false; o->panel_port = std::atoi(v.c_str()); }
@@ -362,6 +364,7 @@ bool pick_from_project(const Options& o, std::vector<Followed>* out) {
         return false;
     }
     if (plugins.size() > 1) {
+        if (o.as_json) std::cout << json{{"event", "choose"}, {"plugins", plugins}}.dump() << std::endl;
         std::cerr << "This project has several plugins; pick one with --plugin:\n";
         for (const auto& p : plugins) std::cerr << "  " << p << "\n";
         return false;
@@ -407,7 +410,31 @@ std::string describe(const LoadReport& r) {
 }
 
 // Plays a plugin live, and swaps in each new build as it lands.
-int cmd_play(const Options& o) {
+int cmd_play(Options o) {
+    // The beat as it was left, unless another is asked for.
+    if (o.pattern.empty() && o.midi_file.empty() && o.input.empty() && !o.fresh) {
+        const json memory = read_memory(memory_file(o.dir));
+        const json was = memory.contains("beat") && memory["beat"].is_object() ? memory["beat"] : json::object();
+        const auto text = [&was](const char* key) {
+            return was.contains(key) && was[key].is_string() ? was[key].get<std::string>() : std::string();
+        };
+        const double tempo = was.contains("tempo") && was["tempo"].is_number() ? was["tempo"].get<double>() : 0;
+        Pattern known;
+        MidiSong readable;
+        std::string error;
+        if (!text("midi").empty()) {
+            if (read_midi(from_utf8(text("midi")), &readable, &error)) o.midi_file = text("midi");
+        } else if (make_pattern(text("pattern"), &known)) {
+            o.pattern = text("pattern");
+        }
+        if (!o.pattern.empty() || !o.midi_file.empty()) {
+            if (was.contains("vary") && was["vary"].is_boolean()) o.vary = o.vary || was["vary"].get<bool>();
+            if (!o.tempo_set && tempo >= 20 && tempo <= 400) {
+                o.tempo = tempo;
+                o.tempo_set = true;
+            }
+        }
+    }
     std::vector<Followed> followed;
     if (is_bundle(o.dir)) {
         followed.push_back({o.dir, utf8(o.dir.filename()), BuildWatch(std::chrono::milliseconds(o.settle_ms))});
@@ -490,7 +517,7 @@ int cmd_play(const Options& o) {
     // (Never destroyed: the thread may still be reading when the program ends.)
     static auto& lines_mutex = *new std::mutex;
     static auto& lines = *new std::vector<std::string>;
-    std::thread([] {
+    std::thread([attached = o.attached] {
         const auto push = [](std::string line) {
             while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
             std::lock_guard<std::mutex> lock(lines_mutex);
@@ -515,6 +542,7 @@ int cmd_play(const Options& o) {
         std::string line;
         while (std::getline(std::cin, line)) push(line);
 #endif
+        if (attached) push("quit");
     }).detach();
     bool quit = false;
     // Notes played by hand, from MIDI devices and the page, go to whatever is playing now.
@@ -592,11 +620,22 @@ int cmd_play(const Options& o) {
         return true;
     };
     Panel panel;
+    // What to play the next time: only once somebody has chosen it.
+    bool beat_chosen = !o.pattern.empty() || !o.midi_file.empty();
+    const auto note_beat = [&] {
+        // "none" is for now: starting in silence the next time would only puzzle.
+        if (!beat_chosen || !session || pattern_name == "none") return;
+        json beat = {{"pattern", pattern_name}, {"tempo", groove.fixed_tempo()}, {"vary", groove.varied()}};
+        if (!song_file.empty()) beat["midi"] = utf8(fs::absolute(song_file));
+        session->set_beat(beat);
+    };
     const auto play_change = [&](const GrooveChange& c, const std::string& text) {
         if (c.has_pattern) pattern_name = c.pattern.name;
         if (c.has_pattern || c.tempo > 0)
             session->host().change_at_next_bar(c.has_pattern ? &c.pattern : nullptr, c.tempo);
         if (c.has_pattern) session->host().set_paused(false);   // asking for a beat is asking to hear it
+        beat_chosen = beat_chosen || c.has_pattern || c.tempo > 0;
+        note_beat();
         say(o, {{"event", "groove"}, {"pattern", c.has_pattern ? json(c.pattern.name) : json()},
                 {"tempo", c.tempo > 0 ? json(c.tempo) : json()}, {"text", text}}, text);
     };
@@ -834,6 +873,7 @@ int cmd_play(const Options& o) {
         hands.set(&session->host());
         playing_info = rep.info;
         pattern_name = session->options().pattern.name;
+        note_beat();
         say(o, {{"event", "playing"}, {"build", utf8(f.bundle)}, {"info", rep.info}, {"seconds", rep.seconds}},
             "Playing " + f.label + ": " + describe(rep) + (instrument ? ", pattern " : ", input ") +
                 (instrument ? session->options().pattern.name : source_name(session->options().source)) + ".");

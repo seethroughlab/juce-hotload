@@ -246,7 +246,8 @@ LoadReport Session::start(const fs::path& bundle) {
     const bool instrument = r->info.value("instrument", false);
     stash_ = memory_.contains("effects") && memory_["effects"].is_array() ? memory_["effects"] : json::array();
     if (r->info.value("inputs", 0) > 0 && !instrument) load_instrument();
-    if (!options_.pattern_set) make_pattern(instrument || instrument_ ? "chord" : "none", &options_.pattern);
+    const bool drums = instrument && r->info.value("drums", false);
+    if (!options_.pattern_set) make_pattern(drums ? "backbeat" : instrument || instrument_ ? "chord" : "none", &options_.pattern);
     if (!options_.source_set) options_.source = instrument ? Source::Silence : Source::Pulse;
     load_effects();
     std::vector<LiveTarget> slots;
@@ -453,6 +454,7 @@ void Session::remember() {
     m["window"] = plugin_frame_;
     if (!last_state_.empty()) m["plugin"] = {{"id", last_state_id_}, {"state", last_state_}};
     else if (memory_.contains("plugin")) m["plugin"] = memory_["plugin"];
+    if (memory_.contains("beat")) m["beat"] = memory_["beat"];
     if (instrument_)
         m["instrument"] = {{"path", path_key(instrument_->path)}, {"id", instrument_->id}, {"name", instrument_->name},
                            {"state", instrument_->state}, {"window", instrument_->frame}};

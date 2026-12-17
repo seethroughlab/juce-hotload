@@ -119,6 +119,8 @@ public:
     // window_open, load}]}.
     nlohmann::json chain_json() const;
 
+    // What is being played, to be remembered with the rest.
+    void set_beat(nlohmann::json beat) { memory_["beat"] = std::move(beat); }
     std::vector<Notice> take_notices();
     const LiveOptions& options() const { return options_; }
     LiveHost& host() { return host_; }

@@ -413,7 +413,7 @@ private:
 
 json info_json(const PluginInfo& i) {
     return {{"format", i.format}, {"name", i.name},     {"vendor", i.vendor},   {"version", i.version},
-            {"id", i.id},         {"instrument", i.instrument}, {"inputs", i.inputs}, {"outputs", i.outputs},
+            {"id", i.id},         {"instrument", i.instrument}, {"drums", i.drums}, {"inputs", i.inputs}, {"outputs", i.outputs},
             {"params", i.params}};
 }
 

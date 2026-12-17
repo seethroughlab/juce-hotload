@@ -29,6 +29,7 @@ struct PluginInfo {
     std::string name, vendor, version;
     std::string id;            // VST3 class ID (32 hex digits) or CLAP id
     bool instrument = false;
+    bool drums = false;            // it says it is a drum instrument
     int inputs = 0, outputs = 0;   // channels on the main buses
     int params = 0;
 };

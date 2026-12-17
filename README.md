@@ -52,10 +52,14 @@ helper**, **played live**, **reloaded on every build**, with **the plugin's wind
 - **Puts an instrument before your effect.** `instrument NAME` (or the page, or `--instrument NAME`) plays an
   installed instrument into the effect you are building, in place of the test signal. It is remembered, with its
   settings; `instrument off` takes it out.
+- **Is an app, too (macOS).** The build makes `juce-hotload.app`: drag it to Applications, open it, and choose your
+  project's folder (or a built `.vst3` or `.clap`), or drop one on its icon. No terminal needed. Closing its window
+  leaves the sound playing; Cmd-Q stops it. To keep macOS from asking for permissions again after each build, sign it
+  as yourself: `-DJUCE_HOTLOAD_SIGN_IDENTITY="<identity>"`.
 - **Keeps the last five minutes you heard.** `save` (or **Save that** on the page) writes them as a WAV file in
   `Music/juce-hotload`; `save 1` only the last minute. When you quit, the end of the session is kept as
   "<plugin> last session.wav", replaced each time.
-- **Picks up where you left off.** The plugin's settings come back the next time, as the chain does. `--fresh` starts
+- **Picks up where you left off.** The plugin's settings, the chain and the beat come back the next time. `--fresh` starts
   without them.
 - **Writes a log of each session**: the beats, chain changes, reloads and late blocks, with their times, in the `logs`
   folder beside the remembered sessions (macOS: `~/Library/Application Support/juce-hotload/logs`). The last 50 are

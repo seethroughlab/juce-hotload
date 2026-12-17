@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 import wave
 
 APP, SYNTH, SYNTH2, GAIN = sys.argv[1:5]
@@ -302,6 +303,46 @@ check("the plugin's settings come back", low > 0 and abs(r.get("peak", 0) / low 
       and len(of(ev, "settings_restored")) == 1, f"{low}, {r.get('peak')}")
 rc, r, err, ev = live([], *TONE, "--fresh", plugin=GAIN, seconds=2)
 check("--fresh starts without them", abs(r.get("peak", 0) / low - 2) < 0.1 and not of(ev, "settings_restored"), str(r))
+
+# The beat chosen last is there the next time; --attached ends with whoever started it.
+def beat(*args, say=(), plugin=SYNTH):
+    p = subprocess.Popen([APP, "play", plugin, "--null-device", "--json", "--no-window", "--attached", *args],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    url = None
+    for line in p.stdout:
+        for x in events(line):
+            url = x.get("url", url)
+        if '"event":"playing"' in line:
+            break
+    time.sleep(0.7)
+    for line in say:
+        p.stdin.write(line + "\n")
+        p.stdin.flush()
+        time.sleep(0.7)
+    with urllib.request.urlopen(url + "state", timeout=5) as r:
+        state = json.loads(r.read())
+    p.stdin.close()
+    try:
+        p.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        return state, None
+    return state, p.returncode
+
+
+forget()
+a, rc = beat()
+check("nothing remembered: the chord", a["pattern"] == "chord" and rc == 0, f"{a['pattern']} {rc}")
+a, rc = beat(say=["groove waltz", "tempo 90"])
+b, rc2 = beat()
+check("the beat comes back, with its tempo", rc == rc2 == 0 and b["pattern"] == "waltz" and abs(b["tempo"] - 90) < 0.01,
+      f"{a['pattern']} {b['pattern']} {b['tempo']}")
+beat(say=["groove none"])
+b, rc = beat()
+check("no beat is not remembered, the one before is", b["pattern"] == "waltz", b["pattern"])
+b, rc = beat("--fresh")
+check("--fresh starts without it", b["pattern"] == "chord", b["pattern"])
+forget()
 
 # What was heard can be saved, and there is a log.
 forget()

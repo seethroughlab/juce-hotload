@@ -452,6 +452,7 @@ public:
                     info_.vendor = c2.vendor;
                     info_.version = c2.version;
                     info_.instrument = std::strstr(c2.subCategories, "Instrument") != nullptr;
+                    info_.drums = std::strstr(c2.subCategories, "Drum") != nullptr;
                 }
             }
             break;
