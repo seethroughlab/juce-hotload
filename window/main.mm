@@ -7,8 +7,9 @@
 //   the process that started it does.
 //
 // Closing the window leaves the sound playing; Quit (Cmd-Q) ends the session too. SIGUSR1 brings the window to the
-// front. For checks: $JUCE_HOTLOAD_WINDOW_SNAPSHOT=<png> writes what the window shows every second and never takes the
-// keyboard; $JUCE_HOTLOAD_APP_ARGS are more arguments for the engine.
+// front. For checks: $JUCE_HOTLOAD_WINDOW_SNAPSHOT=<png> writes what the window shows every second (the end of the
+// page with $JUCE_HOTLOAD_WINDOW_SCROLL set) and never takes the keyboard; $JUCE_HOTLOAD_APP_ARGS are more arguments
+// for the engine.
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
 
@@ -76,7 +77,9 @@ if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$(
     if (const char* png = std::getenv("JUCE_HOTLOAD_WINDOW_SNAPSHOT")) {
         [self.window orderFrontRegardless];   // a hidden one is not drawn
         NSString* file = @(png);
+        const bool bottom = std::getenv("JUCE_HOTLOAD_WINDOW_SCROLL") != nullptr;   // the end of the page instead
         [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer*) {
+            if (bottom) [self.web evaluateJavaScript:@"scrollTo(0,document.body.scrollHeight)" completionHandler:nil];
             [self.web takeSnapshotWithConfiguration:nil completionHandler:^(NSImage* image, NSError*) {
                 if (!image) return;
                 NSBitmapImageRep* bits = [NSBitmapImageRep imageRepWithData:image.TIFFRepresentation];

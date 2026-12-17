@@ -45,6 +45,7 @@
 #include "groove_control.h"
 #include "grooves.h"
 #include "keep.h"
+#include "library.h"
 #include "midi_file.h"
 #include "midi_in.h"
 #include "panel.h"
@@ -411,6 +412,8 @@ std::string describe(const LoadReport& r) {
 
 // Plays a plugin live, and swaps in each new build as it lands.
 int cmd_play(Options o) {
+    seed_library();
+    int transpose = 0;   // semitones, for what is not drums
     // The beat as it was left, unless another is asked for.
     if (o.pattern.empty() && o.midi_file.empty() && o.input.empty() && !o.fresh) {
         const json memory = read_memory(memory_file(o.dir));
@@ -429,6 +432,8 @@ int cmd_play(Options o) {
         }
         if (!o.pattern.empty() || !o.midi_file.empty()) {
             if (was.contains("vary") && was["vary"].is_boolean()) o.vary = o.vary || was["vary"].get<bool>();
+            if (was.contains("transpose") && was["transpose"].is_number_integer())
+                transpose = std::clamp(was["transpose"].get<int>(), -24, 24);
             if (!o.tempo_set && tempo >= 20 && tempo <= 400) {
                 o.tempo = tempo;
                 o.tempo_set = true;
@@ -484,6 +489,15 @@ int cmd_play(Options o) {
         lo.pattern_set = true;
         if (!o.tempo_set && song.tempo > 0) lo.tempo = song.tempo;
     }
+    // What plays before any transposing, and what it is in the library.
+    Pattern base = lo.pattern;
+    const auto id_of = [&](const fs::path& file, const std::string& pattern) {
+        if (file.empty()) return pattern;
+        const std::string id = library_id(file);
+        return id.empty() ? utf8(file.stem()) : id;
+    };
+    if (lo.pattern_set && library_pitched(id_of(song_file, lo.pattern.name))) lo.pattern = transposed(lo.pattern, transpose);
+    else if (lo.pattern_set) transpose = 0;
 
     SessionOptions so;
     if (!o.instrument.empty()) {
@@ -566,7 +580,27 @@ int cmd_play(Options o) {
     GrooveControl groove(o.pattern, o.tempo_set ? o.tempo : 0, o.vary);
 
     if (!o.midi_file.empty()) groove.other(lo.pattern, song.tempo);
-    std::vector<fs::path> kept = midi_files();
+    // The library as last looked at, and as the page gets it.
+    std::vector<LibraryGroup> lib;
+    json lib_json;
+    auto last_look = std::chrono::steady_clock::now();
+    const auto look = [&] {
+        lib = library();
+        lib_json = json::array();
+        for (const auto& g : lib) {
+            json items = json::array();
+            for (const auto& i : g.items) {
+                json item = {{"id", i.id}, {"name", i.name}};
+                if (!i.about.empty()) item["about"] = i.about;
+                if (i.tempo > 0) item["tempo"] = i.tempo;
+                if (i.builtin) item["builtin"] = true;
+                items.push_back(item);
+            }
+            lib_json.push_back({{"name", g.name}, {"pitched", g.pitched}, {"items", items}});
+        }
+        last_look = std::chrono::steady_clock::now();
+    };
+    look();
 
     auto command_error = [&](const std::string& line, const std::string& error, const json& matches = nullptr) {
         json ev = {{"event", "command_error"}, {"command", line}, {"error", error}};
@@ -625,14 +659,20 @@ int cmd_play(Options o) {
     const auto note_beat = [&] {
         // "none" is for now: starting in silence the next time would only puzzle.
         if (!beat_chosen || !session || pattern_name == "none") return;
-        json beat = {{"pattern", pattern_name}, {"tempo", groove.fixed_tempo()}, {"vary", groove.varied()}};
+        json beat = {{"pattern", pattern_name}, {"tempo", groove.fixed_tempo()}, {"vary", groove.varied()},
+                     {"transpose", transpose}};
         if (!song_file.empty()) beat["midi"] = utf8(fs::absolute(song_file));
         session->set_beat(beat);
     };
     const auto play_change = [&](const GrooveChange& c, const std::string& text) {
-        if (c.has_pattern) pattern_name = c.pattern.name;
+        Pattern next;
+        if (c.has_pattern) {
+            pattern_name = c.pattern.name;
+            base = c.pattern;
+            next = library_pitched(id_of(song_file, pattern_name)) ? transposed(base, transpose) : base;
+        }
         if (c.has_pattern || c.tempo > 0)
-            session->host().change_at_next_bar(c.has_pattern ? &c.pattern : nullptr, c.tempo);
+            session->host().change_at_next_bar(c.has_pattern ? &next : nullptr, c.tempo);
         if (c.has_pattern) session->host().set_paused(false);   // asking for a beat is asking to hear it
         beat_chosen = beat_chosen || c.has_pattern || c.tempo > 0;
         note_beat();
@@ -664,7 +704,9 @@ int cmd_play(Options o) {
                 "groove NAME       that groove (or its number); grooves lists them",
                 "tempo BPM         that tempo for every groove; tempo auto: each brings its own",
                 "midi              the MIDI devices; midi N hears only that one, midi all, midi off",
-                "load NAME         a kept MIDI file (or any file's path); files lists those kept",
+                "load NAME         a MIDI file in the library (Bass/Walking, or any file's path); files lists them",
+                "transpose N       what is not drums, N semitones up (or down, -N); transpose 0 to undo",
+                "library           the folder of MIDI files, in Finder",
                 "channel N         only that channel of the MIDI file; channel all",
                 "instrument NAME   an installed instrument played into your effect; instrument off",
                 "vary              each repeat a little different, on or off",
@@ -745,25 +787,56 @@ int cmd_play(Options o) {
         tail.erase(0, std::min(tail.size(), tail.find_first_not_of(" \t")));
         while (!tail.empty() && (tail.back() == ' ' || tail.back() == '\t')) tail.pop_back();
         if (cmd == "files") {
-            kept = midi_files();
+            look();
             json list = json::array();
-            std::string text = kept.empty() ? "No MIDI files kept yet; load one by its path" : "MIDI files:";
-            for (const auto& f : kept) {
-                list.push_back(utf8(f.stem()));
-                text += "\n  " + utf8(f.stem());
+            std::string text = "In " + utf8(library_folder()) + ":";
+            for (const auto& g : lib) {
+                std::string names;
+                for (const auto& i : g.items)
+                    if (!i.builtin) {
+                        list.push_back(i.id);
+                        names += (names.empty() ? "" : ", ") + i.name;
+                    }
+                text += "\n  " + g.name + ": " + (names.empty() ? "(none)" : names);
             }
             say(o, {{"event", "files"}, {"files", list}}, text);
             return;
+        }
+        if (cmd == "library") {
+            std::error_code ec;
+            fs::create_directories(library_folder(), ec);
+            say(o, {{"event", "library"}, {"folder", utf8(library_folder())}}, "The MIDI files are in " + utf8(library_folder()));
+            if (o.windows && !o.as_json) open_outside(utf8(library_folder()));
+            return;
+        }
+        if (cmd == "transpose") {
+            char* end = nullptr;
+            const long n = std::strtol(tail.c_str(), &end, 10);
+            if (tail.empty() || (end && *end) || n < -24 || n > 24)
+                return command_error(line, "transpose takes a number of semitones from -24 to 24");
+            transpose = int(n);
+            const std::string id = id_of(song_file, pattern_name);
+            if (!library_pitched(id)) {
+                note_beat();
+                return say(o, {{"event", "transpose"}, {"transpose", transpose}},
+                           "Transpose " + std::to_string(transpose) + ", for what is not drums.");
+            }
+            const Pattern next = transposed(base, transpose);
+            session->host().change_at_next_bar(&next, 0);
+            note_beat();
+            return say(o, {{"event", "transpose"}, {"transpose", transpose}},
+                       "Next bar: " + id + (transpose ? ", " + std::string(transpose > 0 ? "up " : "down ") +
+                                                    std::to_string(std::abs(transpose)) + " semitone" +
+                                                    (std::abs(transpose) == 1 ? "" : "s")
+                                              : std::string(", as written")) + ".");
         }
         if (cmd == "load") {
             if (tail.size() > 1 && (tail.front() == '"' || tail.front() == '\'') && tail.back() == tail.front())
                 tail = tail.substr(1, tail.size() - 2);
             if (tail.empty()) return command_error(line, "Load what? Type a MIDI file's path, or the name of one kept");
-            kept = midi_files();
-            fs::path file;
+            look();
+            fs::path file = library_file(tail);
             std::error_code ec;
-            for (const auto& f : kept)
-                if (utf8(f.stem()) == tail) file = f;
             if (file.empty() && fs::is_regular_file(from_utf8(tail), ec)) file = from_utf8(tail);
             if (file.empty()) return command_error(line, "No MIDI file " + tail);
             MidiSong next;
@@ -873,6 +946,7 @@ int cmd_play(Options o) {
         hands.set(&session->host());
         playing_info = rep.info;
         pattern_name = session->options().pattern.name;
+        if (!lo.pattern_set) base = session->options().pattern;   // chosen by what the plugin is
         note_beat();
         say(o, {{"event", "playing"}, {"build", utf8(f.bundle)}, {"info", rep.info}, {"seconds", rep.seconds}},
             "Playing " + f.label + ": " + describe(rep) + (instrument ? ", pattern " : ", input ") +
@@ -903,9 +977,12 @@ int cmd_play(Options o) {
             st["reloads"] = reloads;
             st["late"] = late_seen;
         }
-        json files = json::array();
-        for (const auto& f : kept) files.push_back(utf8(f.stem()));
-        st["files"] = files;
+        if (std::chrono::steady_clock::now() - last_look > std::chrono::seconds(2)) look();   // changed in Finder
+        const std::string playing = id_of(song_file, pattern_name);
+        st["library"] = lib_json;
+        st["playing"] = playing;
+        st["transpose"] = transpose;
+        st["transposes"] = library_pitched(playing);
         st["song"] = {{"name", song.name}, {"channels", song.channels}, {"channel", song_channel}};
         st["grooves"] = grooves_list;
         st["midi"] = devices;
@@ -931,12 +1008,12 @@ int cmd_play(Options o) {
                                     {"format", p.extension() == ".clap" ? "CLAP" : "VST3"}});
                 return list.dump(-1, ' ', false, json::error_handler_t::replace);
             },
-            [](std::string name, std::string bytes) {
+            [](std::string name, std::string group, std::string bytes) {
                 std::string error;
-                const fs::path file = keep_midi(name, bytes, &error);
+                const fs::path file = keep_midi(name, bytes, library_drop_folder(group), &error);
                 if (file.empty()) return error;
                 const std::lock_guard<std::mutex> lock(lines_mutex);
-                lines.push_back("load " + utf8(file.stem()));
+                lines.push_back("load " + library_id(file));
                 return std::string();
             });
         if (up) {

@@ -217,23 +217,7 @@ bool read_midi(const fs::path& file, MidiSong* out, std::string* error) {
     return true;
 }
 
-fs::path midi_folder() {
-    const fs::path sessions = memory_dir();
-    return (sessions.filename() == "sessions" ? sessions.parent_path() : sessions) / "MIDI";
-}
-
-std::vector<fs::path> midi_files() {
-    std::vector<fs::path> out;
-    std::error_code ec;
-    for (fs::directory_iterator it(midi_folder(), ec), end; !ec && it != end; it.increment(ec)) {
-        const std::string ext = utf8(it->path().extension());
-        if (ext == ".mid" || ext == ".midi" || ext == ".MID") out.push_back(it->path());
-    }
-    std::sort(out.begin(), out.end());
-    return out;
-}
-
-fs::path keep_midi(const std::string& name, const std::string& bytes, std::string* error) {
+fs::path keep_midi(const std::string& name, const std::string& bytes, const fs::path& folder, std::string* error) {
     MidiSong song;
     if (!parse_midi(bytes, &song, error)) return {};
     // Only the last part of the name, and nothing a file system could take for anything else.
@@ -250,9 +234,9 @@ fs::path keep_midi(const std::string& name, const std::string& bytes, std::strin
         stem.resize(n);
     }
     std::error_code ec;
-    fs::create_directories(midi_folder(), ec);
+    fs::create_directories(folder, ec);
     for (int i = 1; i < 1000; ++i) {
-        const fs::path to = midi_folder() / from_utf8(stem + (i > 1 ? " " + std::to_string(i) : "") + ".mid");
+        const fs::path to = folder / from_utf8(stem + (i > 1 ? " " + std::to_string(i) : "") + ".mid");
         if (fs::exists(to, ec)) {
             if (read_all(to) == bytes) return to;
             continue;
@@ -264,7 +248,7 @@ fs::path keep_midi(const std::string& name, const std::string& bytes, std::strin
         fs::remove(to, ec);
         break;
     }
-    *error = "it could not be written to " + utf8(midi_folder());
+    *error = "it could not be written to " + utf8(folder);
     return {};
 }
 

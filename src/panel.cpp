@@ -44,7 +44,7 @@ Panel::~Panel() {
 
 bool Panel::start(int port, std::function<void(std::string)> command,
                   std::function<void(int key, float velocity)> note, std::function<std::string()> plugins,
-                  std::function<std::string(std::string name, std::string bytes)> midi_file) {
+                  std::function<std::string(std::string name, std::string group, std::string bytes)> midi_file) {
     Impl& m = *impl_;
     // Other web pages must not drive this: only our own address as the host (no DNS rebinding), and a header on
     // every POST, which a page from elsewhere cannot send without a permission we never give.
@@ -73,7 +73,8 @@ bool Panel::start(int port, std::function<void(std::string)> command,
         if (key >= 0 && key < 128) note(key, 0.9f);
     });
     m.server.Post("/midi", [midi_file](const httplib::Request& q, httplib::Response& r) {
-        const std::string error = midi_file(q.has_param("name") ? q.get_param_value("name") : "MIDI", q.body);
+        const std::string error = midi_file(q.has_param("name") ? q.get_param_value("name") : "MIDI",
+                                              q.has_param("group") ? q.get_param_value("group") : "", q.body);
         if (!error.empty()) r.status = 422;
         r.set_content(error, "text/plain; charset=utf-8");
     });

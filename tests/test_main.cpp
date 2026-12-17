@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <random>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -19,6 +20,7 @@
 #include "ipc.h"
 #include "groove_control.h"
 #include "grooves.h"
+#include "library.h"
 #include "midi_file.h"
 #include "pattern.h"
 #include "watch.h"
@@ -531,8 +533,54 @@ void test_midi_file() {
     }
 }
 
+void test_library() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("jhl-library-" + std::to_string(std::random_device{}()));
+#ifdef _WIN32
+    _putenv_s("JUCE_HOTLOAD_STATE_DIR", dir.string().c_str());
+#else
+    setenv("JUCE_HOTLOAD_STATE_DIR", dir.string().c_str(), 1);
+#endif
+    seed_library();
+    std::vector<std::string> names;
+    int files = 0;
+    for (const auto& g : library()) {
+        names.push_back(g.name);
+        for (const auto& i : g.items) {
+            if (i.builtin) continue;
+            ++files;
+            MidiSong song;
+            std::string error;
+            // Every starter file reads back, with its tempo and notes that fit a loop.
+            CHECK(read_midi(library_file(i.id), &song, &error) && song.tempo > 0 && !song.notes.empty());
+            CHECK(song.pattern().loop_beats >= 4 && library_group(i.id) == g.name);
+        }
+    }
+    CHECK((names == std::vector<std::string>{"Drums", "Bass", "Chords", "Arps", "Leads", "Pads", "Checks"}));
+    CHECK(files >= 12 && library()[0].items.size() > grooves().size());
+    // What you delete stays deleted.
+    fs::remove(library_file("Bass/Acid"));
+    seed_library();
+    CHECK(library_file("Bass/Acid").empty() && !library_file("Walking").empty());
+    // Drums are not transposed; the rest is, and nothing falls off the keyboard.
+    CHECK(!library_pitched("backbeat") && !library_pitched("Drums/Motorik") && !library_pitched("kit"));
+    CHECK(library_pitched("chord") && library_pitched("Bass/Walking") && library_pitched("Mine/x"));
+    Pattern climb;
+    CHECK(make_pattern("climb", &climb));
+    const Pattern up = transposed(climb, 40);
+    CHECK(up.notes.size() < climb.notes.size() && up.notes.front().key == climb.notes.front().key + 40);
+    CHECK(library_drop_folder("Bass") == library_folder() / "Bass" && library_drop_folder("../x") == library_folder());
+    fs::remove_all(dir);
+#ifdef _WIN32
+    _putenv_s("JUCE_HOTLOAD_STATE_DIR", "");
+#else
+    unsetenv("JUCE_HOTLOAD_STATE_DIR");
+#endif
+}
+
 int main() {
     test_midi_file();
+    test_library();
     test_grooves();
     test_change_at_bar();
     test_groove_commands();

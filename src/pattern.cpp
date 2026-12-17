@@ -90,6 +90,18 @@ void index_pattern(Pattern* p) {
     std::sort(p->edges.begin(), p->edges.end(), [](const Pattern::Edge& a, const Pattern::Edge& b) { return a.at < b.at; });
 }
 
+Pattern transposed(const Pattern& p, int semitones) {
+    if (semitones == 0) return p;
+    Pattern out = p;
+    out.notes.clear();
+    for (PatternNote n : p.notes) {
+        n.key += semitones;
+        if (n.key >= 0 && n.key <= 127) out.notes.push_back(n);
+    }
+    if (!p.edges.empty()) index_pattern(&out);
+    return out;
+}
+
 int schedule(const Pattern& p, std::int64_t sample_pos, int frames, double sample_rate, double tempo,
              ScheduledEvent* out, int max) {
     if (p.notes.empty() || p.loop_beats <= 0 || frames <= 0) return 0;

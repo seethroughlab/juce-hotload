@@ -32,10 +32,8 @@ struct MidiSong {
 bool parse_midi(const std::string& bytes, MidiSong* out, std::string* error);
 bool read_midi(const fs::path& file, MidiSong* out, std::string* error);
 
-// The folder of kept files, and the .mid files in it by name.
-fs::path midi_folder();
-std::vector<fs::path> midi_files();
-// Keeps a file there under (a safe form of) `name`; the same bytes are not kept twice. Returns where, or an empty path.
-fs::path keep_midi(const std::string& name, const std::string& bytes, std::string* error);
+// Keeps a file in `folder` under (a safe form of) `name`; the same bytes are not kept twice. Returns where, or an
+// empty path.
+fs::path keep_midi(const std::string& name, const std::string& bytes, const fs::path& folder, std::string* error);
 
 }   // namespace hotload

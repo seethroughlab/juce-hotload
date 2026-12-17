@@ -15,10 +15,10 @@ public:
     Panel();
     ~Panel();
     // `command` gets a typed line, `note` a key pressed on the page, `plugins` answers with the installed plugins
-    // (JSON), `midi_file` gets a MIDI file opened on the page and answers with what went wrong, or nothing. All are called on the server's threads. `port` 0 takes any free one.
+    // (JSON), `midi_file` gets a MIDI file opened on the page (and the group shown there) and answers with what went wrong, or nothing. All are called on the server's threads. `port` 0 takes any free one.
     bool start(int port, std::function<void(std::string)> command, std::function<void(int key, float velocity)> note,
                std::function<std::string()> plugins,
-               std::function<std::string(std::string name, std::string bytes)> midi_file);
+               std::function<std::string(std::string name, std::string group, std::string bytes)> midi_file);
     void publish(std::string state);
     std::string url() const;
     // Opens the controls, or brings them to the front. `window`: in their own window (juce-hotload-window, beside this

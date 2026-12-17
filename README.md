@@ -42,13 +42,20 @@ helper**, **played live**, **reloaded on every build**, with **the plugin's wind
 - **Shows the chain and the notes.** `play` opens a window (macOS; a page in your browser elsewhere, or with
   `--browser`): what feeds
   your plugin, your plugin, the effects after it, and the notes going in. Add, bypass, move and remove effects,
-  choose the beat, and play drums from it. Everything on it is also a typed command. `--no-panel` leaves it out.
+  choose what it plays, and play drums or notes from it. Everything on it is also a typed command. `--no-panel` leaves it out.
 - **Hears your keyboard and pads.** Notes from every MIDI device play on top of the beat (`groove none` for just
   you); plug one in at any time. `midi` lists them, `midi 2` hears only that one, `midi off` none. Notes only for
   now: no pitch bend, aftertouch or controllers.
-- **Plays your MIDI files.** Open or drop them on the page, or `load PATH` (`--midi FILE` at the start). They loop in
-  whole bars at their own tempo and are kept for next time; `channel 10` plays one channel. Tempo changes inside a
-  file are not followed.
+- **Plays from a MIDI library you can see.** `~/Music/juce-hotload/MIDI` starts with a folder for each kind of
+  part (Drums, Bass, Chords, Arps, Leads, Pads), a few short phrases in each, written for juce-hotload; add your own
+  files and folders in Finder, delete what you don't want. The window's **What it plays** has a tab for each folder,
+  with the built-in patterns that fit it (the grooves under Drums, `chord`, `arp` and `bass` under theirs, the test
+  patterns under Checks); it opens on Drums for a drum plugin, Chords for anything else, then on what you played
+  last. Files dropped on the window go in the folder of the tab shown. Typed: `files` lists them, `load Bass/Walking`
+  (or any file's path; `--midi FILE` at the start), `library` shows the folder. Files loop in whole bars at their own
+  tempo; `channel 10` plays one channel; tempo changes inside a file are not followed.
+- **Transposes.** `transpose -3` (or Transpose on the window) moves what plays by semitones, for a bass line or a
+  chord file to suit your instrument's range; drums are never transposed. It is remembered with the beat.
 - **Puts an instrument before your effect.** `instrument NAME` (or the page, or `--instrument NAME`) plays an
   installed instrument into the effect you are building, in place of the test signal. It is remembered, with its
   settings; `instrument off` takes it out.

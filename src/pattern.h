@@ -31,6 +31,9 @@ struct Pattern {
 
 void index_pattern(Pattern* p);
 
+// The pattern moved by `semitones`; a note that would fall off the keyboard (below 0 or above 127) is left out.
+Pattern transposed(const Pattern& p, int semitones);
+
 // "chord", "arp", "bass", "climb", "hit", "drums", "kit", "none", or a groove's name (grooves.h). Returns false when
 // the name is unknown.
 // "drums" and "kit" play General MIDI drum notes (36 kick, 38 snare, 42 closed hat...), for drum plugins.

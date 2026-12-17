@@ -241,8 +241,23 @@ check("something that is no MIDI file is refused", ask("midi?name=x.mid", "hello
 check("a MIDI file can be sent", ask("midi?name=..%2F..%2FOne%20note.mid", song.decode("latin1"), mine)[0] == 200)
 time.sleep(1)
 state = json.loads(ask("state")[1])
-check("it is kept under its own name, and plays", state["files"] == ["One note"] and state["pattern"] == "One note"
-      and any(n[1] == 72 for n in state["notes"]), str(state["files"]) + str(state["pattern"]))
+groups = {g["name"]: [i["id"] for i in g["items"]] for g in state["library"]}
+check("it is kept under its own name, and plays", "One note" in groups.get("Unsorted", []) and state["playing"] == "One note"
+      and any(n[1] == 72 for n in state["notes"]), str(groups.get("Unsorted")) + str(state["playing"]))
+check("the library starts with its folders", list(groups)[:6] == ["Drums", "Bass", "Chords", "Arps", "Leads", "Pads"]
+      and "waltz" in groups["Drums"] and "Bass/Walking" in groups["Bass"], str(list(groups)))
+check("a file sent from a tab goes in its folder", ask("midi?name=Mine.mid&group=Leads", song.decode("latin1"), mine)[0] == 200)
+time.sleep(1)
+state = json.loads(ask("state")[1])
+check("and plays from there", state["playing"] == "Leads/Mine" and state["transposes"], str(state["playing"]))
+ask("command", "transpose 12", mine)
+time.sleep(2)
+state = json.loads(ask("state")[1])
+check("transpose moves it up", state["transpose"] == 12 and any(n[1] == 84 for n in state["notes"]), str(state["notes"][-4:]))
+ask("command", "groove waltz", mine)
+time.sleep(1)
+state = json.loads(ask("state")[1])
+check("but leaves drums alone", not state["transposes"] and state["transpose"] == 12, str(state["transposes"]))
 ask("command", "quit", mine)
 out, _ = p.communicate(timeout=20)
 r = next((x for x in events(out) if x.get("event") == "summary"), {})
