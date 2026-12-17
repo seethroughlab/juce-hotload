@@ -27,7 +27,7 @@ canvas{display:block;width:100%;height:190px;background:var(--card);border:1px s
 dialog{border:2px solid var(--ink);border-radius:8px;width:min(560px,92vw);padding:18px}
 #found{max-height:50vh;overflow:auto;margin-top:10px;display:grid;gap:4px}#found button{text-align:left}
 </style></head><body>
-<header><h1 id="name">Waiting for the plugin</h1><span class="dim" id="info"></span><span id="bar"></span><button id="save">Save that</button><button id="folder">Recordings</button></header>
+<header><h1 id="name">Waiting for the plugin</h1><span class="dim" id="info"></span><span id="bar"></span><button id="pause" style="min-width:92px">Pause</button><button id="save">Save that</button><button id="folder">Recordings</button></header>
 <section><h2>Chain</h2><div id="chain"></div></section>
 <section><h2>Notes going in</h2><canvas id="roll" aria-label="Notes of the last eight seconds"></canvas>
 <div class="bits"><span class="dim">MIDI devices</span><span id="devices" class="bits" style="margin:0"></span></div>
@@ -36,7 +36,7 @@ dialog{border:2px solid var(--ink);border-radius:8px;width:min(560px,92vw);paddi
 <input id="bpm" type="number" min="20" max="400" style="width:90px"><button id="auto">Each groove's own</button>
 <button id="vary">Vary</button><button id="silent">No beat (play it yourself)</button></div><div id="grooves"></div></section>
 <section id="drop"><h2>MIDI files</h2><div class="bits" style="margin:0"><button id="open">Open MIDI files</button>
-<input id="file" type="file" accept=".mid,.midi" multiple hidden><span class="dim">or drop them anywhere on this page. They are kept for next time.</span></div>
+<input id="file" type="file" accept=".mid,.midi" multiple hidden><span class="dim">or drop them anywhere in this window. They are kept for next time.</span></div>
 <div class="bits" id="files"></div><div class="bits" id="channels"></div></section>
 <div id="say" role="status"></div>
 <dialog id="pick"><label for="q" id="what"></label><br><input id="q" placeholder="Search" style="width:100%;margin-top:8px"><div id="found"></div>
@@ -70,6 +70,8 @@ let front=0;async function pick(f){front=f;$('what').textContent=f?'Choose an in
 function found(){const q=$('q').value.toLowerCase();$('found').replaceChildren(...plugins.filter(p=>p.name.toLowerCase().includes(q)).map(p=>
  el('button',{onclick:()=>{cmd(front?'instrument '+p.path:`add ${(S.effects?.length||0)+1} ${p.path}`);$('pick').close()}},p.name+' ',el('small',{className:'dim',textContent:p.format}))))}
 $('q').oninput=()=>plugins&&found();$('close').onclick=()=>$('pick').close();
+$('pause').title='Space does the same';$('pause').onclick=()=>cmd(S.paused?'play':'pause');
+addEventListener('keydown',e=>{if(e.code!=='Space'||e.repeat||$('pick').open||e.target.matches('input,button:focus-visible'))return;e.preventDefault();$('pause').click()});
 $('save').title='Keeps the last five minutes of what you heard';$('save').onclick=()=>cmd('save');$('folder').onclick=()=>cmd('recordings');
 $('auto').onclick=()=>cmd('tempo auto');$('vary').onclick=()=>cmd('vary');$('silent').onclick=()=>cmd('groove none');
 $('bpm').onchange=e=>cmd('tempo '+e.target.value);
@@ -88,7 +90,8 @@ function files(){const g=S.song||{},k=JSON.stringify([S.files,g]);if(k===fk)retu
 async function poll(){
  try{const r=await fetch('/state');S=await r.json();if(lost){last=-1;lost=false;drawn=''}
   const t=performance.now();if(last<0)last=S.notes?.at(-1)?.[0]||0;for(const n of S.notes||[])if(n[0]>last){last=n[0];notes.push({t,key:n[1],v:n[2],live:n[3]})}
-  $('name').textContent=S.plugin?.name||'Waiting for the plugin';
+  $('name').textContent=S.plugin?.name||'Waiting for the plugin';const T=S.plugin?S.plugin.name+' in juce-hotload':'juce-hotload';if(document.title!==T)document.title=T;
+  $('pause').textContent=S.paused?'Play':'Pause';$('pause').classList.toggle('on',!!S.paused);
   $('info').textContent=S.plugin?`${S.plugin.format} ${S.plugin.version||''}, ${S.late||0} late blocks, ${S.reloads||0} reloads`:'';
   $('bar').textContent=S.tempo?`${+S.tempo.toFixed(1)} BPM, beat ${Math.floor(S.beats)+1}`:'';
   if(document.activeElement!==$('bpm')&&S.tempo)$('bpm').value=+S.tempo.toFixed(1);

@@ -104,6 +104,8 @@ struct LiveHost::Impl {
     std::atomic<Change*> pending_change{nullptr};
     std::atomic<Change*> spent[4] = {};
     std::atomic<std::uint64_t> changes{0};
+    std::atomic<bool> pause{false};
+    bool was_paused = false, paused_now = false;   // the audio thread's
 
     // Notes played by hand, on their way to the audio thread (one reader; writers take the lock).
     static constexpr std::uint32_t kLive = 256;
@@ -210,6 +212,7 @@ struct LiveHost::Impl {
     }
 
     float input_sample(std::int64_t pos) {
+        if (paused_now) return 0.0f;
         const double frames_per_beat = sr * 60.0 / block_tempo;
         switch (o.source) {
             case Source::Silence: return 0.0f;
@@ -244,7 +247,7 @@ struct LiveHost::Impl {
                                   ev[i].velocity};
         b->num_events = static_cast<std::uint32_t>(count);
         b->frames = static_cast<std::uint32_t>(n);
-        b->playing = 1;
+        b->playing = paused_now ? 0 : 1;
         b->tempo = block_tempo;
         b->beats = beat0;
         b->sample_pos = sample_pos;
@@ -330,13 +333,24 @@ struct LiveHost::Impl {
 
         for (int at = 0; at < frames;) {
             const int n = std::min(o.block, frames - at);
-            const double beat0 = seq.beats;
-            block_tempo = seq.tempo;
             Change* bar_change = nullptr;
             int bar = -1;
-            if (pending_change.load(std::memory_order_relaxed) && (bar = seq.next_bar(n, sr)) >= 0)
-                bar_change = pending_change.exchange(nullptr, std::memory_order_acq_rel);
-            int ne = bar_change ? seq.advance(n, sr, scratch, kMaxEvents, bar,
+            int ne = 0;
+            paused_now = pause.load(std::memory_order_acquire);
+            if (paused_now || was_paused) ne = seq.release_held(scratch, kMaxEvents);
+            if (pending_change.load(std::memory_order_acquire)) {
+                // Nobody is waiting for the bar line while it is paused: the music is moved on to it.
+                if (paused_now || was_paused) seq.skip_to_bar(sr);
+                if ((bar = seq.next_bar(n, sr)) >= 0) bar_change = pending_change.exchange(nullptr, std::memory_order_acq_rel);
+            }
+            was_paused = paused_now;
+            const double beat0 = seq.beats;
+            block_tempo = seq.tempo;
+            if (paused_now) {
+                if (bar_change)
+                    seq.advance(0, sr, scratch + ne, kMaxEvents - ne, 0,
+                                bar_change->has_pattern ? &bar_change->pattern : nullptr, bar_change->tempo);
+            } else ne = bar_change ? seq.advance(n, sr, scratch, kMaxEvents, bar,
                                                 bar_change->has_pattern ? &bar_change->pattern : nullptr, bar_change->tempo)
                                   : seq.advance(n, sr, scratch, kMaxEvents);
             if (bar_change) {
@@ -481,6 +495,7 @@ bool LiveHost::start(const LiveOptions& o, LiveTarget first, const std::vector<L
     m.seq = Sequencer{};
     m.seq.pattern = o.pattern;
     m.seq.tempo = m.block_tempo = o.tempo;
+    m.was_paused = m.paused_now = false;
     if (slots.size() > static_cast<size_t>(kSlots) || order.size() > slots.size()) {
         *error = "at most " + std::to_string(kMaxEffects) + " effects";
         return false;
@@ -629,6 +644,9 @@ void LiveHost::change_at_next_bar(const Pattern* pattern, double tempo) {
     }
     impl_->pending_change.store(c, std::memory_order_release);
 }
+
+void LiveHost::set_paused(bool paused) { impl_->pause.store(paused, std::memory_order_release); }
+bool LiveHost::paused() const { return impl_->pause.load(std::memory_order_relaxed); }
 
 void LiveHost::play_note(bool on, int key, float velocity) {
     auto& m = *impl_;

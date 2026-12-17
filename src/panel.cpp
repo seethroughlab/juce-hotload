@@ -2,6 +2,7 @@
 
 #include <httplib.h>
 
+#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <mutex>
@@ -19,6 +20,7 @@ extern char** environ;
 #endif
 
 #include "discovery.h"
+#include "helper_process.h"
 
 namespace hotload {
 
@@ -30,6 +32,7 @@ struct Panel::Impl {
     std::mutex lock;
     std::string state = "{}";
     int port = 0;
+    int window = 0;   // the process showing the controls
 };
 
 Panel::Panel() : impl_(std::make_unique<Impl>()) {}
@@ -88,7 +91,27 @@ void Panel::publish(std::string state) {
 
 std::string Panel::url() const { return "http://127.0.0.1:" + std::to_string(impl_->port) + "/"; }
 
-void Panel::open() const { open_outside(url()); }
+bool Panel::open(bool window) {
+#ifdef __APPLE__
+    const std::filesystem::path exe = helper_path().parent_path() / "juce-hotload-window";
+    std::error_code ec;
+    if (window && std::filesystem::exists(exe, ec)) {
+        pid_t& pid = impl_->window;
+        if (pid > 0 && waitpid(pid, nullptr, WNOHANG) == 0) {
+            kill(pid, SIGUSR1);
+            return true;
+        }
+        const std::string path = exe.string(), address = url();
+        char* const args[] = {const_cast<char*>(path.c_str()), const_cast<char*>(address.c_str()), nullptr};
+        if (posix_spawn(&pid, path.c_str(), nullptr, nullptr, args, environ) == 0) return true;
+        pid = 0;
+    }
+#else
+    (void)window;
+#endif
+    open_outside(url());
+    return false;
+}
 
 void open_outside(const std::string& what) {
 #ifdef _WIN32

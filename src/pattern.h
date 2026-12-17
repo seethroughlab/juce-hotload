@@ -63,6 +63,11 @@ struct Sequencer {
     // The frame in the next `frames` where the current pattern's next bar starts (0 when nothing is playing), or -1.
     int next_bar(int frames, double sample_rate) const;
 
+    // Ends every held note, at frame 0; returns how many events that took.
+    int release_held(ScheduledEvent* out, int max);
+    // Moves on, silently, to where the next bar starts.
+    void skip_to_bar(double sample_rate);
+
     // Writes the next `frames` of events and moves on. With `at` >= 0 (from next_bar), the change happens at that
     // frame: held notes end, `next` (if any) is swapped in and starts from its beginning, and `next_tempo` (if > 0)
     // takes over. The old pattern is left in `next`, so nothing is freed here.

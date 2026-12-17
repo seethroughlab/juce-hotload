@@ -76,7 +76,8 @@ struct Options {
     std::string instrument;   // --instrument: before the plugin, when it is an effect
     std::string midi_file;    // --midi
     bool fresh = false;       // nothing remembered
-    bool panel = true;        // the page that shows the chain
+    bool panel = true;        // the controls
+    bool browser = false;     // in the browser, not in a window of their own
     int panel_port = 0;       // any free one
     int block = 256;
     int rate = 48000;
@@ -97,7 +98,7 @@ void usage() {
                  "                          [--null-device] [--json] [--then EFFECT.vst3|EFFECT.clap]... [--no-window]\n"
                  "    plays the plugin (through the effects), and swaps in each new build as it lands\n"
                  "    patterns: " << pattern_names() << "\n"
-                 "    a page in your browser shows the chain and the notes (--no-panel: none; --panel-port N)\n"
+                 "    a window shows the chain, the notes and the beats (--browser: in your browser; --no-panel: none)\n"
                  "    --instrument NAME|PATH: an installed instrument played into your effect\n"
                  "    --fresh: the plugin as it starts, without its settings or the chain from last time\n"
                  "    --midi FILE: plays a MIDI file, over and over\n"
@@ -134,6 +135,7 @@ bool parse(int argc, char** argv, Options* o) {
         else if (a == "--instrument") { if (!next(&v)) return false; o->instrument = v; }
         else if (a == "--midi") { if (!next(&v)) return false; o->midi_file = v; }
         else if (a == "--fresh") o->fresh = true;
+        else if (a == "--browser") o->browser = true;
         else if (a == "--no-panel") o->panel = false;
         else if (a == "--panel-port") { if (!next(&v)) return false; o->panel_port = std::atoi(v.c_str()); }
         else if (a == "--block") { if (!next(&v)) return false; o->block = std::clamp(std::atoi(v.c_str()), 16, kMaxFrames); }
@@ -589,10 +591,12 @@ int cmd_play(const Options& o) {
         *out = found[0];
         return true;
     };
+    Panel panel;
     const auto play_change = [&](const GrooveChange& c, const std::string& text) {
         if (c.has_pattern) pattern_name = c.pattern.name;
         if (c.has_pattern || c.tempo > 0)
             session->host().change_at_next_bar(c.has_pattern ? &c.pattern : nullptr, c.tempo);
+        if (c.has_pattern) session->host().set_paused(false);   // asking for a beat is asking to hear it
         say(o, {{"event", "groove"}, {"pattern", c.has_pattern ? json(c.pattern.name) : json()},
                 {"tempo", c.tempo > 0 ? json(c.tempo) : json()}, {"text", text}}, text);
     };
@@ -616,6 +620,7 @@ int cmd_play(const Options& o) {
         }
         if (cmd == "help" || cmd == "?") {
             const std::vector<std::string> help = {
+                "pause             the beat stops at once; pause again (or play) carries on from there",
                 "] or [            the next or previous drum groove, from the next bar",
                 "groove NAME       that groove (or its number); grooves lists them",
                 "tempo BPM         that tempo for every groove; tempo auto: each brings its own",
@@ -632,6 +637,7 @@ int cmd_play(const Options& o) {
                 "move N M          effect N to place M",
                 "open N            effect N's window",
                 "w                 every window that is closed",
+                "controls          the window with the controls, if you closed it",
                 "save [MINUTES]    the last minutes of what you heard (5 unless you say fewer) as a WAV file",
                 "recordings        the folder they are in",
                 "quit (or q)       stop playing",
@@ -641,7 +647,17 @@ int cmd_play(const Options& o) {
             say(o, {{"event", "help"}, {"commands", help}}, text);
             return;
         }
+        if (cmd == "controls") {
+            if (!o.panel) return command_error(line, "The controls are off (--no-panel)");
+            if (!o.as_json) panel.open(!o.browser);
+            return;
+        }
         if (!session) return command_error(line, "nothing is playing yet");
+        if (cmd == "pause" || cmd == "play") {
+            const bool paused = cmd == "pause" && !session->host().paused();
+            session->host().set_paused(paused);
+            return say(o, {{"event", paused ? "paused" : "resumed"}}, paused ? "Paused." : "Playing.");
+        }
         if (cmd == "recordings") {
             std::error_code ec;
             fs::create_directories(recordings_folder(), ec);
@@ -825,7 +841,6 @@ int cmd_play(const Options& o) {
         return true;
     };
 
-    Panel panel;
     const auto publish = [&] {
         json st = {{"message", g_said}, {"pattern", pattern_name}, {"vary", groove.varied()}, {"reloads", 0}};
         json grooves_list = json::array(), devices = json::array(), notes = json::array();
@@ -841,6 +856,7 @@ int cmd_play(const Options& o) {
             st["source"] = !instrument && !session->instrument() ? std::string(source_name(session->options().source))
                            : pattern_name == "none" ? std::string("MIDI only") : pattern_name;
             st["effects"] = chain["effects"];
+            st["paused"] = session->host().paused();
             st["beats"] = session->host().beats();
             st["tempo"] = session->host().tempo();
             st["device"] = o.null_device ? std::string("No sound card") : session->host().device_name();
@@ -885,10 +901,11 @@ int cmd_play(const Options& o) {
             });
         if (up) {
             publish();
-            say(o, {{"event", "panel"}, {"url", panel.url()}}, "The chain is at " + panel.url());
-            if (o.windows && !o.as_json) panel.open();
+            const bool window = o.windows && !o.as_json && panel.open(!o.browser);
+            say(o, {{"event", "panel"}, {"url", panel.url()}},
+                window ? "The controls are in their own window." : "The controls are at " + panel.url());
         } else {
-            say(o, {{"event", "panel_failed"}}, "The page that shows the chain could not start.");
+            say(o, {{"event", "panel_failed"}}, "The controls could not start; type help for the commands.");
         }
     }
 

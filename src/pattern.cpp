@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <cstdint>
 #include <utility>
 
@@ -144,6 +145,23 @@ int Sequencer::next_bar(int frames, double sample_rate) const {
     while (std::llround(k * bar * fpb) < frame) k += 1;
     const std::int64_t f = std::llround(k * bar * fpb) - frame;
     return f < frames ? static_cast<int>(f) : -1;
+}
+
+int Sequencer::release_held(ScheduledEvent* out, int max) {
+    int count = 0;
+    for (int k = 0; k < 128 && count < max; ++k)
+        if (held[k] > 0) {
+            out[count++] = {0, false, k, 0.0f};
+            held[k] = 0;
+        }
+    return count;
+}
+
+void Sequencer::skip_to_bar(double sample_rate) {
+    const int n = next_bar(std::numeric_limits<int>::max(), sample_rate);
+    if (n <= 0) return;
+    frame += n;
+    beats += double(n) * tempo / (sample_rate * 60.0);
 }
 
 int Sequencer::advance(int frames, double sample_rate, ScheduledEvent* out, int max, int at, Pattern* next,

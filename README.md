@@ -39,7 +39,8 @@ helper**, **played live**, **reloaded on every build**, with **the plugin's wind
   type while it plays, each followed by Enter: `]` next, `[` previous, `groove waltz`, `tempo 140` (kept for every
   groove; `tempo auto` to undo), `vary` (each repeat a little different, with fills; or start with `--vary`). The
   change lands on the next bar line.
-- **Shows the chain and the notes.** `play` opens a page in your browser (served on this computer only): what feeds
+- **Shows the chain and the notes.** `play` opens a window (macOS; a page in your browser elsewhere, or with
+  `--browser`): what feeds
   your plugin, your plugin, the effects after it, and the notes going in. Add, bypass, move and remove effects,
   choose the beat, and play drums from it. Everything on it is also a typed command. `--no-panel` leaves it out.
 - **Hears your keyboard and pads.** Notes from every MIDI device play on top of the beat (`groove none` for just

@@ -1,6 +1,6 @@
 #pragma once
-// The page `play` opens: the chain, the notes going in, and the grooves. A small web server on this computer only
-// (127.0.0.1); the page shows the state the main loop publishes and sends back the same commands one can type.
+// The controls `play` opens: the chain, the notes going in, and the grooves, in a window of their own on macOS and in
+// the browser elsewhere. A small web server on this computer only (127.0.0.1) feeds them; the page shows the state the main loop publishes and sends back the same commands one can type.
 #include <functional>
 #include <memory>
 #include <string>
@@ -21,7 +21,9 @@ public:
                std::function<std::string(std::string name, std::string bytes)> midi_file);
     void publish(std::string state);
     std::string url() const;
-    void open() const;   // in the user's browser
+    // Opens the controls, or brings them to the front. `window`: in their own window (juce-hotload-window, beside this
+    // program), if there is one. Returns whether that is where they are; otherwise the browser has them.
+    bool open(bool window);
 
     struct Impl;
 

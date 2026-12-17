@@ -97,6 +97,10 @@ public:
     // From the next bar, plays `pattern` (null: keep the current one) at `tempo` (<= 0: keep it). A change asked for
     // before the last one has happened replaces it. Call from one thread.
     void change_at_next_bar(const Pattern* pattern, double tempo);
+    // Stops the pattern (and the test signal) at once, or carries on from the same place. Held notes end; what is
+    // ringing rings out, and notes played by hand are still heard. A change asked for meanwhile happens right away.
+    void set_paused(bool paused);
+    bool paused() const;
     std::uint64_t changes() const;   // how many have happened
 
     // A note played by hand, on top of the pattern, heard from the next block. From any thread.

@@ -157,6 +157,51 @@ check("an unknown one is said", any(x.get("event") == "command_error" for x in e
 check("every change happened", r.get("pattern_changes") == 3, str(r))
 check("and the audio ran on", p.returncode == 0 and r.get("late", 999) <= r.get("blocks", 0) // 20, str(r))
 
+# Pause: silence and a beat that stands still, then on from the same place; a beat asked for meanwhile plays at once.
+p = subprocess.Popen([APP, "play", SYNTH, "--null-device", "--json", "--no-window", "--seconds", "14", "--pattern", "dense"],
+                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+at = None
+head = ""
+while '"event":"playing"' not in head:
+    got = p.stdout.readline()
+    if not got:
+        break
+    head += got
+    for x in events(got):
+        at = x.get("url", at)
+
+
+def look():
+    with urllib.request.urlopen(at + "state", timeout=5) as r:
+        return json.loads(r.read())
+
+
+def say(line, wait):
+    p.stdin.write(line + "\n")
+    p.stdin.flush()
+    time.sleep(wait)
+
+
+time.sleep(1.5)
+running = look()
+say("pause", 0.8)
+a = look()
+time.sleep(2.2)
+b = look()
+say("play", 0.7)
+c = look()
+say("pause", 0.5)
+say("groove waltz", 0.8)
+d = look()
+out, _ = p.communicate(timeout=30)
+ev = events(head + out)
+quiet = [x.get("peak", 1) for x in ev if x.get("event") == "stats"]
+check("it runs, then pause stands still", not running["paused"] and a["paused"] and a["beats"] == b["beats"] > running["beats"],
+      f"{running['beats']} {a['beats']} {b['beats']}")
+check("and is silent", min(quiet) < 1e-4 and max(quiet) > 0.1, str(quiet))
+check("play carries on from there", not c["paused"] and 0 < c["beats"] - b["beats"] < 3, f"{b['beats']} {c['beats']}")
+check("a beat asked for while paused plays", not d["paused"] and d["pattern"] == "waltz" and d["tempo"] == 100, str(d["tempo"]))
+
 # The page: its state, notes played from it, the same commands, and nobody else's requests.
 p = subprocess.Popen([APP, "play", SYNTH, "--null-device", "--json", "--no-window", "--seconds", "8", "--pattern", "none"],
                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
