@@ -19,12 +19,12 @@
 #include <unistd.h>
 
 static NSString* const kStartPage = @R"PAGE(<!doctype html><html lang="en"><head><meta charset="utf-8"><title>juce-hotload</title><style>
-:root{--bg:#d9d9d5;--card:#fff;--ink:#151514;--dim:#5c5c57;--line:#a9a9a3;--mine:#ffe600}
-*{box-sizing:border-box;min-width:0}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 "Helvetica Neue",Arial,sans-serif}
+:root{--bg:#1c1d20;--card:#2a2c31;--ink:#e6e7e9;--dim:#a3a7ad;--line:#3a3d42;--mine:#ffd43b}
+*{box-sizing:border-box;min-width:0}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 -apple-system,"Helvetica Neue",Arial,sans-serif}
 main{max-width:640px;margin:0 auto;padding:64px 28px}h1{font-size:30px;line-height:1.05;margin:0 0 8px}h2{font-size:16px;margin:36px 0 10px}
 p{margin:0 0 20px;color:var(--dim)}button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:12px 16px;cursor:pointer;display:block;width:100%;text-align:left;margin:0 0 6px;overflow-wrap:anywhere}
-button:hover{border-color:var(--ink)}:focus-visible{outline:3px solid #0a58ca;outline-offset:1px}small{display:block;color:var(--dim);font-size:14px}
-#open{background:var(--mine);border:2px solid var(--ink);font-weight:bold}#say{background:var(--ink);color:#fff;border-radius:6px;padding:12px 16px;white-space:pre-wrap;overflow-wrap:anywhere;margin:0 0 20px;max-height:240px;overflow:auto}
+button:hover{border-color:#6a6f77}:focus-visible{outline:2px solid #6aa8ff;outline-offset:1px}small{display:block;color:var(--dim);font-size:14px}
+#open{background:var(--mine);color:#141414;border-color:var(--mine);font-weight:600}#say{background:#15161a;color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:12px 16px;white-space:pre-wrap;overflow-wrap:anywhere;margin:0 0 20px;max-height:240px;overflow:auto}
 </style></head><body><main><h1 id="title"></h1><p id="about"></p><div id="say" role="status" hidden></div><div id="choices"></div><button id="open">Open…</button>
 <section id="recent" hidden><h2>Recent</h2><div id="list"></div></section></main><script>{
 const $=i=>document.getElementById(i),send=m=>webkit.messageHandlers.app.postMessage(m),D=/*DATA*/null;
@@ -56,7 +56,7 @@ if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$(
     WKWebViewConfiguration* config = [WKWebViewConfiguration new];
     config.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
     if (self.standalone) [config.userContentController addScriptMessageHandler:self name:@"app"];
-    self.web = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 1040, 820) configuration:config];
+    self.web = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 1240, 860) configuration:config];
     self.web.UIDelegate = self;
     self.web.navigationDelegate = self;
     self.window = [[NSWindow alloc] initWithContentRect:self.web.frame
@@ -67,6 +67,11 @@ if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$(
     self.window.releasedWhenClosed = NO;
     self.window.delegate = self;
     self.window.title = @"juce-hotload";
+    // Dark, as the pages are: the title bar too, and nothing white before a page has drawn.
+    NSColor* ground = [NSColor colorWithSRGBRed:0x1c / 255.0 green:0x1d / 255.0 blue:0x20 / 255.0 alpha:1];
+    self.window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    self.window.backgroundColor = ground;
+    self.web.underPageBackgroundColor = ground;
     self.window.contentMinSize = NSMakeSize(520, 400);
     self.window.contentView = self.web;
     [self.window center];

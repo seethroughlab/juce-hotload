@@ -20,6 +20,11 @@ class MacWindow;
 @property(nonatomic, assign) hotload::ui::MacWindow* owner;
 @end
 
+// A key the plugin's editor doesn't use climbs the responder chain to the window, which ends it here.
+@interface JHLWindow : NSWindow
+@property(nonatomic, assign) hotload::ui::MacWindow* owner;
+@end
+
 namespace hotload::ui {
 
 namespace {
@@ -112,7 +117,9 @@ std::unique_ptr<Window> Window::create(const std::string& title, int w, int h, b
     const NSRect rect = NSMakeRect(0, 0, std::max(w, 1), std::max(h, 1));
     NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable;
     if (resizable) style |= NSWindowStyleMaskResizable;
-    win->window = [[NSWindow alloc] initWithContentRect:rect styleMask:style backing:NSBackingStoreBuffered defer:NO];
+    JHLWindow* jw = [[JHLWindow alloc] initWithContentRect:rect styleMask:style backing:NSBackingStoreBuffered defer:NO];
+    jw.owner = win.get();
+    win->window = jw;
     if (!win->window) {
         if (error) *error = "cannot make a window";
         return nullptr;
@@ -174,6 +181,18 @@ void post(std::function<void()> f) {
 }
 
 }   // namespace hotload::ui
+
+@implementation JHLWindow
+- (void)keyDown:(NSEvent*)event {
+    const NSEventModifierFlags mods = event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl |
+                                                             NSEventModifierFlagOption | NSEventModifierFlagShift);
+    if (event.keyCode == 49 && mods == 0) {   // space
+        if (!event.isARepeat && self.owner && self.owner->delegate) self.owner->delegate->window_space_pressed();
+        return;
+    }
+    [super keyDown:event];
+}
+@end
 
 @implementation JHLWindowDelegate
 

@@ -40,9 +40,11 @@ helper**, **played live**, **reloaded on every build**, with **the plugin's wind
   groove; `tempo auto` to undo), `vary` (each repeat a little different, with fills; or start with `--vary`). The
   change lands on the next bar line.
 - **Shows the chain and the notes.** `play` opens a window (macOS; a page in your browser elsewhere, or with
-  `--browser`): what feeds
-  your plugin, your plugin, the effects after it, and the notes going in. Add, bypass, move and remove effects,
-  choose what it plays, and play drums or notes from it. Everything on it is also a typed command. `--no-panel` leaves it out.
+  `--browser`) laid out like a DAW's: a transport bar (pause, tempo, bar and beat, transpose, MIDI in, Save last
+  5 min), a browser of what to play on the left, the notes going in, and the chain along the bottom, from what
+  feeds your plugin through your plugin and its effects to the output, with each one's CPU and a level meter. Add,
+  bypass, move and remove effects there, and play drums or notes from it. Everything on it is also a typed command.
+  `--no-panel` leaves it out. Space pauses and plays, there or in a plugin's window (unless the plugin uses space).
 - **Hears your keyboard and pads.** Notes from every MIDI device play on top of the beat (`groove none` for just
   you); plug one in at any time. `midi` lists them, `midi 2` hears only that one, `midi off` none. Notes only for
   now: no pitch bend, aftertouch or controllers.

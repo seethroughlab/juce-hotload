@@ -410,10 +410,16 @@ void Session::save_state() {
     last_save_ = std::chrono::steady_clock::now();
 }
 
-// Windows the user closed.
+// Windows the user closed, and space pressed in a plugin's window (play/pause, as on the page).
 void Session::handle_events() {
+    auto space = [this](const nlohmann::json& ev) {
+        if (ev.value("event", std::string()) != "space") return false;
+        host_.set_paused(!host_.paused());
+        return true;
+    };
     if (current_ && current_->helper) {
         for (const auto& ev : current_->helper->take_events()) {
+            if (space(ev)) continue;
             if (ev.value("event", std::string()) != "window_closed") continue;
             if (is_frame(ev["frame"])) plugin_frame_ = ev["frame"];
             plugin_window_open_ = false;
@@ -425,6 +431,7 @@ void Session::handle_events() {
         Effect& e = *effect;
         if (!e.run) continue;
         for (const auto& ev : e.run->helper->take_events()) {
+            if (space(ev)) continue;
             if (ev.value("event", std::string()) != "window_closed") continue;
             if (is_frame(ev["frame"])) e.frame = ev["frame"];
             e.window_open = false;

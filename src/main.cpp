@@ -576,6 +576,7 @@ int cmd_play(Options o) {
     std::string pattern_name = lo.pattern.name;
     json playing_info;
     int reloads = 0;
+    double level = 0, plugin_load = 0;   // the output's peak and the plugin's slowest block, lately: for the page
     std::uint64_t late_seen = 0;
     GrooveControl groove(o.pattern, o.tempo_set ? o.tempo : 0, o.vary);
 
@@ -947,6 +948,9 @@ int cmd_play(Options o) {
         playing_info = rep.info;
         pattern_name = session->options().pattern.name;
         if (!lo.pattern_set) base = session->options().pattern;   // chosen by what the plugin is
+        if (const int g = lo.pattern_set || o.tempo_set ? -1 : find_groove(pattern_name);
+            g >= 0 && grooves()[size_t(g)].name == pattern_name)
+            session->host().change_at_next_bar(nullptr, grooves()[size_t(g)].tempo);   // a groove brings its tempo
         note_beat();
         say(o, {{"event", "playing"}, {"build", utf8(f.bundle)}, {"info", rep.info}, {"seconds", rep.seconds}},
             "Playing " + f.label + ": " + describe(rep) + (instrument ? ", pattern " : ", input ") +
@@ -983,6 +987,10 @@ int cmd_play(Options o) {
         st["playing"] = playing;
         st["transpose"] = transpose;
         st["transposes"] = library_pitched(playing);
+        st["auto_tempo"] = groove.fixed_tempo() <= 0;
+        st["beats_per_bar"] = base.beats_per_bar > 0 ? base.beats_per_bar : 4.0;
+        st["level"] = level;
+        st["load"] = plugin_load;
         st["song"] = {{"name", song.name}, {"channels", song.channels}, {"channel", song_channel}};
         st["grooves"] = grooves_list;
         st["midi"] = devices;
@@ -1111,6 +1119,8 @@ int cmd_play(Options o) {
         overall_peak = std::max(overall_peak, now_stats.peak);
         overall_worst = std::max(overall_worst, now_stats.worst_load);
         s = now_stats;
+        level = now_stats.peak;
+        plugin_load = now_stats.worst_load;
         g_beat = session->host().beats();
         if (s.late > late_logged && t - late_at >= 1.0) {
             char text[96];

@@ -20,6 +20,7 @@
 //   {"cmd":"quit"}
 // And one line the helper sends unasked, with no "id":
 //   {"event":"window_closed","frame":{...}}   the user closed the window (playing carries on)
+//   {"event":"space"}                          space pressed in the window, unused by the editor (play/pause)
 //
 // Threads: the main thread runs the platform's message loop (ui.h), and every command runs there, so a plugin's
 // editor and its timers work as in a DAW. Another thread reads stdin and posts each line to it. Audio is processed
@@ -374,6 +375,7 @@ public:
     void window_resized(int w, int h) override {
         if (plugin_) plugin_->editor_set_size(w, h);
     }
+    void window_space_pressed() override { reply({{"event", "space"}}, json::object()); }
     void window_scale_changed(double scale) override {
         int w = 0, h = 0;
         if (plugin_ && window_ && plugin_->editor_set_scale(scale, &w, &h) && w > 0 && h > 0)
