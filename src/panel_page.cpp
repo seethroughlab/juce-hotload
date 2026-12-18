@@ -30,9 +30,10 @@ header{display:flex;align-items:center;gap:14px;padding:10px 14px;background:var
 aside{width:290px;flex:none;display:flex;flex-direction:column;background:var(--side);border-right:1px solid var(--edge)}
 #q{width:100%;background:var(--well)}
 #browse{display:flex;flex:1;min-height:0}
-#cats{width:112px;flex:none;border-right:1px solid #2f3236;overflow:auto;padding:2px 0}
+#cats{width:128px;flex:none;border-right:1px solid #2f3236;overflow:auto;padding:2px 0}
 #cats button,#items button{display:flex;width:100%;border:0;border-radius:0;background:none;min-height:28px;padding:0 10px;align-items:center;gap:6px;text-align:left}
 #cats button.sel,#items button.sel{background:var(--sel);font-weight:600}
+#cats button.genre{padding-left:22px;font-size:12px;min-height:24px;color:var(--dim)}#cats button.genre.sel{color:var(--ink)}
 #cats .n{margin-left:auto;color:#8f949a;font-weight:400;font-size:12px}
 #list{flex:1;display:flex;flex-direction:column;min-height:0}#items{flex:1;overflow:auto}
 #items .ic{width:12px;flex:none;color:#8f949a;font-size:11px}#items .sel .ic{color:var(--mine)}
@@ -129,30 +130,45 @@ let dk='';function devices(){const d=S.midi||[],k=JSON.stringify(d);if(k===dk)re
  const opts=[el('option',{value:'all',textContent:d.length?'All devices':'None found'}),...d.map((x,i)=>el('option',{value:i+1,textContent:x.name})),el('option',{value:'off',textContent:'None'})];
  $('midi').replaceChildren(...opts);$('midi').value=on.length===d.length?'all':on.length===1?String(d.indexOf(on[0])+1):'off'}
 
-// The browser: folders, then what is in the one chosen; a search looks in all of them.
-let tab='',bk='';const L=()=>S.library||[];
+// The browser: folders, the genres in the one chosen, then what is in that genre; a search looks in all of them.
+// A genre of '' is all of the folder; '◆' is its built-ins, and '·' its files outside any genre.
+let tab='',genre='',bk='';const L=()=>S.library||[];
 const groupOf=id=>L().find(g=>g.items.some(x=>x.id===id))?.name;
+const genreOf=x=>x.genre||(x.builtin?'◆':'·'),genreName=k=>k==='◆'?'Built in':k==='·'?'Other':k;
+function genres(g){const k=[...new Set(g.items.map(genreOf))];if(!g.items.some(x=>x.genre))return[];
+ return k.sort((a,b)=>(a==='◆'?-1:b==='◆'?1:a==='·'?1:b==='·'?-1:a.localeCompare(b)))}
 function browser(){
  if(!L().length)return;
- if(!tab){const g=groupOf(S.playing);if(g)tab=g;else if(S.plugin)tab=isDrums()?'Drums':'Chords';else return}
- const q=$('q').value.trim().toLowerCase(),k=JSON.stringify([L(),tab,S.playing,q]);if(k===bk)return;bk=k;
- $('cats').replaceChildren(...L().map(g=>{const x=el('button',{className:g.name===tab&&!q?'sel':'',onclick:()=>{tab=g.name;$('q').value='';bk=''}},
-  g.items.some(i=>i.id===S.playing)?el('span',{textContent:'▶ ',style:'color:var(--mine);font-size:10px'}):'',g.name,el('span',{className:'n',textContent:g.items.length}));
-  if(g.name===tab&&!q)x.setAttribute('aria-current','true');return x}));
- const G=L().find(g=>g.name===tab)||L()[0];
- const list=q?L().flatMap(g=>g.items.filter(x=>x.name.toLowerCase().includes(q)||(x.about||'').toLowerCase().includes(q)).map(x=>({...x,group:g.name}))):G.items;
+ if(!tab){const g=groupOf(S.playing);if(g){tab=g;const x=L().find(G=>G.name===g).items.find(x=>x.id===S.playing);genre=x?.genre||''}
+  else if(S.plugin)tab=isDrums()?'Drums':'Chords';else return}
+ const q=$('q').value.trim().toLowerCase(),k=JSON.stringify([L(),tab,genre,S.playing,q]);if(k===bk)return;bk=k;
+ const G=L().find(g=>g.name===tab)||L()[0],gs=genres(G);if(genre&&!gs.includes(genre))genre='';
+ const playing=list=>list.some(i=>i.id===S.playing)?el('span',{textContent:'▶ ',style:'color:var(--mine);font-size:10px'}):'';
+ $('cats').replaceChildren(...L().flatMap(g=>{const on=g.name===tab&&!q;
+  const x=el('button',{className:on&&!genre?'sel':'',onclick:()=>{tab=g.name;genre='';$('q').value='';bk=''}},
+   playing(g.items),g.name,el('span',{className:'n',textContent:g.items.length}));
+  if(on)x.setAttribute('aria-current','true');x.setAttribute('aria-expanded',String(on&&gs.length>0));
+  if(!on||!gs.length)return[x];
+  return[x,...gs.map(n=>{const its=g.items.filter(i=>genreOf(i)===n);
+   const b=el('button',{className:'genre'+(n===genre?' sel':''),onclick:()=>{genre=n;bk=''}},playing(its),genreName(n),el('span',{className:'n',textContent:its.length}));
+   if(n===genre)b.setAttribute('aria-current','true');return b})]}));
+ const list=q?L().flatMap(g=>g.items.filter(x=>x.name.toLowerCase().includes(q)||(x.about||'').toLowerCase().includes(q)||(x.genre||'').toLowerCase().includes(q))
+   .map(x=>({...x,where:g.name+(x.genre?' · '+x.genre:'')})))
+  :G.items.filter(x=>!genre||genreOf(x)===genre).map(x=>({...x,where:!genre&&x.genre?x.genre:''}));
  $('items').replaceChildren(...(list.length?list.map(x=>{const on=x.id===S.playing;
-  const r=el('button',{className:on?'sel':'',title:x.about||'',onclick:()=>cmd(x.builtin?'groove '+x.id:'load '+x.id)},
+  const r=el('button',{className:on?'sel':'',title:x.about||x.name,onclick:()=>cmd(x.builtin?'groove '+x.id:'load '+x.id)},
    el('span',{className:'ic',textContent:on?'▶':x.builtin?'◆':'♪'}),el('span',{className:'nm',textContent:x.name}),
-   ...(x.group?[el('span',{className:'g',textContent:x.group})]:[]),el('span',{className:'bpm mono',textContent:x.tempo||''}));
+   ...(x.where?[el('span',{className:'g',textContent:x.where})]:[]),el('span',{className:'bpm mono',textContent:x.tempo||''}));
   r.setAttribute('role','listitem');return r}):[el('p',{className:'dim',style:'padding:0 10px',textContent:q?'Nothing matches.':'No MIDI files in '+G.name+' yet: add some, or drop them here.'})]));
- const into=G&&!q&&G.name!=='Checks'&&G.name!=='Unsorted'?G.name:'';
+ const into=dropInto();
  $('hint').textContent='◆ built in · ♪ MIDI file. Files dropped here go in '+(into||'the MIDI folder')+'.'}
+// Where a dropped file goes: the folder chosen, and its genre when one is.
+function dropInto(){if(!tab||$('q').value||tab==='Checks'||tab==='Unsorted')return'';return tab+(genre&&genre!=='◆'&&genre!=='·'?'/'+genre:'')}
 $('q').oninput=()=>{bk=''};$('lib').onclick=()=>cmd('library');
 let ck='';function channels(){const g=S.song||{},k=JSON.stringify(g);if(k===ck)return;ck=k;
  $('channels').replaceChildren(...(g.channels?.length>1?[el('span',{className:'cap',style:'width:100%',textContent:'Channels of '+g.name}),
   ...[0,...g.channels].map(c=>el('button',{textContent:c?c+(c===10?' drums':''):'All',className:c===g.channel?'on':'',onclick:()=>cmd('channel '+(c||'all'))}))]:[]))}
-async function send(list){const into=tab&&!$('q').value&&tab!=='Checks'&&tab!=='Unsorted'?'&group='+encodeURIComponent(tab):'';
+async function send(list){const into=dropInto()?'&group='+encodeURIComponent(dropInto()):'';
  for(const f of list){const r=await fetch('/midi?name='+encodeURIComponent(f.name)+into,{method:'POST',headers:{'X-Hotload':'1','Content-Type':'audio/midi'},body:f}).catch(()=>null);
  if(!r?.ok){note=f.name+' was not loaded: '+(r?await r.text()||'it is too big':'juce-hotload did not answer');noteT=performance.now()}}}
 let note='',noteT=-1e9;

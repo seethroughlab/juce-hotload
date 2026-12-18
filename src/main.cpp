@@ -592,6 +592,7 @@ int cmd_play(Options o) {
             json items = json::array();
             for (const auto& i : g.items) {
                 json item = {{"id", i.id}, {"name", i.name}};
+                if (!i.genre.empty()) item["genre"] = i.genre;
                 if (!i.about.empty()) item["about"] = i.about;
                 if (i.tempo > 0) item["tempo"] = i.tempo;
                 if (i.builtin) item["builtin"] = true;

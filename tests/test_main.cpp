@@ -570,6 +570,22 @@ void test_library() {
     const Pattern up = transposed(climb, 40);
     CHECK(up.notes.size() < climb.notes.size() && up.notes.front().key == climb.notes.front().key + 40);
     CHECK(library_drop_folder("Bass") == library_folder() / "Bass" && library_drop_folder("../x") == library_folder());
+    // A group's subfolders are its genres: a file there is in the group, with the genre.
+    fs::create_directories(library_folder() / "Bass" / "Jazz" / "Deeper");
+    fs::copy_file(library_file("Bass/Walking"), library_folder() / "Bass" / "Jazz" / "Walk.mid");
+    fs::copy_file(library_file("Bass/Walking"), library_folder() / "Bass" / "Jazz" / "Deeper" / "Walk2.mid");
+    std::string jazz, deeper, plain = "?";
+    for (const auto& g : library())
+        for (const auto& i : g.items) {
+            if (i.id == "Bass/Jazz/Walk") jazz = g.name + ":" + i.genre;
+            if (i.id == "Bass/Jazz/Deeper/Walk2") deeper = g.name + ":" + i.genre;
+            if (i.id == "Bass/Walking") plain = i.genre;
+        }
+    CHECK(jazz == "Bass:Jazz" && deeper == "Bass:Jazz" && plain.empty());
+    CHECK(library_group("Bass/Jazz/Walk") == "Bass" && library_pitched("Bass/Jazz/Walk") && !library_file("Walk").empty());
+    CHECK(library_drop_folder("Bass/Jazz") == library_folder() / "Bass" / "Jazz");
+    CHECK(library_drop_folder("Bass/../Bass") == library_folder() && library_drop_folder("Bass/Jazz/Deeper") == library_folder());
+    CHECK(library_drop_folder("Bass/Rock") == library_folder() && library_drop_folder("Bass/") == library_folder());
     fs::remove_all(dir);
 #ifdef _WIN32
     _putenv_s("JUCE_HOTLOAD_STATE_DIR", "");

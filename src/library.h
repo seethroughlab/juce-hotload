@@ -1,6 +1,7 @@
 #pragma once
 // The MIDI library: what `play` can play, in groups. Each group is a subfolder of one folder you can see and fill
 // (Drums, Bass, Chords, Arps, Leads, Pads, and any you add), with the built-in patterns that fit it among its files.
+// A group's own subfolders are its genres (Drums/Rock/Backbeat.mid); a file directly in the group has none.
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -12,6 +13,7 @@ namespace fs = std::filesystem;
 struct LibraryItem {
     std::string id;      // what to load: a file's path in the library ("Bass/Walking"), or a built-in's name
     std::string name;    // what to show
+    std::string genre;   // the subfolder of its group it is in ("Rock"), or "" (built-ins, files in the group itself)
     std::string about;   // built-ins only
     double tempo = 0;    // its own, or 0
     bool builtin = false;
@@ -46,7 +48,8 @@ bool pitched_group(const std::string& group);
 // Whether transposing what has that id makes sense: not for drums.
 bool library_pitched(const std::string& id);
 
-// A subfolder of the library to keep a dropped file in: `group` if it is a plain folder name, else the library.
+// A subfolder of the library to keep a dropped file in: `group` ("Drums", or "Drums/Rock" for a genre) if it is
+// a folder there, made of plain names, else the library.
 fs::path library_drop_folder(const std::string& group);
 
 }   // namespace hotload

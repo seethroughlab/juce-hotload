@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -267,15 +268,20 @@ std::vector<LibraryGroup> library() {
         g.pitched = pitched_group(name);
         return g;
     };
-    for (const auto& g : grooves()) group("Drums").items.push_back({g.name, g.name, g.feel, g.tempo, true});
-    for (const Builtin& b : kBuiltins) group(b.group).items.push_back({b.name, b.name, b.about, 0, true});
+    for (const auto& g : grooves()) group("Drums").items.push_back({g.name, g.name, "", g.feel, g.tempo, true});
+    for (const Builtin& b : kBuiltins) group(b.group).items.push_back({b.name, b.name, "", b.about, 0, true});
 
     std::vector<std::string> folders;
     for (const fs::path& f : library_files(&folders)) {
         const std::string id = library_id(f);
         if (id.empty()) continue;
         const auto slash = id.find('/');
-        group(slash == std::string::npos ? "Unsorted" : id.substr(0, slash)).items.push_back({id, utf8(f.stem()), "", 0, false});
+        LibraryItem item{id, utf8(f.stem()), "", "", 0, false};
+        if (slash != std::string::npos) {
+            const auto next = id.find('/', slash + 1);
+            if (next != std::string::npos) item.genre = id.substr(slash + 1, next - slash - 1);
+        }
+        group(slash == std::string::npos ? "Unsorted" : id.substr(0, slash)).items.push_back(std::move(item));
     }
     for (const auto& f : folders) group(f);   // an empty one shows too
     std::vector<LibraryGroup> out;
@@ -310,8 +316,20 @@ bool library_pitched(const std::string& id) {
 
 fs::path library_drop_folder(const std::string& group) {
     std::error_code ec;
-    const bool plain = !group.empty() && group != "." && group != ".." && group.find_first_of("/\\:") == std::string::npos;
-    const fs::path in = library_folder() / from_utf8(group);
+    // At most two plain names: a group and a genre in it.
+    std::vector<std::string> parts;
+    for (std::size_t at = 0;;) {
+        const auto slash = group.find('/', at);
+        parts.push_back(group.substr(at, slash == std::string::npos ? std::string::npos : slash - at));
+        if (slash == std::string::npos) break;
+        at = slash + 1;
+    }
+    bool plain = parts.size() <= 2;
+    fs::path in = library_folder();
+    for (const auto& p : parts) {
+        plain = plain && !p.empty() && p != "." && p != ".." && p.find_first_of("\\:") == std::string::npos;
+        in /= from_utf8(p);
+    }
     if (plain && fs::is_directory(in, ec)) return in;
     return library_folder();
 }
