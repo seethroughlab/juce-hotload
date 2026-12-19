@@ -531,6 +531,27 @@ public:
         processor_->setProcessing(true);
         sample_rate_ = sample_rate;
         scratch_.assign(static_cast<size_t>(std::max(1, max_block)) * 2, 0.0f);
+        // Every bus gets its buffers in each process call, as a DAW gives them: a plugin with more buses than the
+        // main ones (separate outputs for each drum, a side-chain input) may read or write them all. Ours are
+        // the main buses; the others get spare buffers, silence going in and nothing heard coming out.
+        const size_t frames = static_cast<size_t>(std::max(1, max_block));
+        auto spare = [&](const std::vector<int32>& channels, std::vector<std::vector<float>>* store,
+                         std::vector<std::vector<float*>>* ptrs, std::vector<AudioBusBuffers>* buses) {
+            store->clear();
+            ptrs->assign(channels.size(), {});
+            buses->assign(channels.size(), AudioBusBuffers{});
+            for (size_t b = 0; b < channels.size(); ++b) {
+                (*buses)[b].numChannels = channels[b];
+                if (b == 0) continue;   // the main bus: the caller's buffers, set in process()
+                for (int32 c = 0; c < channels[b]; ++c) {
+                    store->emplace_back(frames, 0.0f);
+                    (*ptrs)[b].push_back(store->back().data());
+                }
+                (*buses)[b].channelBuffers32 = (*ptrs)[b].empty() ? nullptr : (*ptrs)[b].data();
+            }
+        };
+        spare(in_channels_, &spare_in_, &spare_in_ptrs_, &in_buses_);
+        spare(out_channels_, &spare_out_, &spare_out_ptrs_, &out_buses_);
         active_ = true;
         return true;
     }
@@ -579,20 +600,24 @@ public:
         ctx.timeSigNumerator = t.numerator;
         ctx.timeSigDenominator = t.denominator;
 
-        AudioBusBuffers inbus{}, outbus{};
-        inbus.numChannels = info_.inputs;
-        inbus.channelBuffers32 = const_cast<float**>(in);
-        outbus.numChannels = info_.outputs;
-        outbus.channelBuffers32 = const_cast<float**>(out);
+        if (!in_buses_.empty()) {
+            in_buses_[0].numChannels = info_.inputs;
+            in_buses_[0].channelBuffers32 = const_cast<float**>(in);
+            for (auto& buf : spare_in_) std::fill(buf.begin(), buf.end(), 0.0f);   // silence, whatever was left
+        }
+        if (!out_buses_.empty()) {
+            out_buses_[0].numChannels = info_.outputs;
+            out_buses_[0].channelBuffers32 = const_cast<float**>(out);
+        }
 
         ProcessData data{};
         data.processMode = kRealtime;
         data.symbolicSampleSize = kSample32;
         data.numSamples = frames;
-        data.numInputs = info_.inputs > 0 ? 1 : 0;
-        data.numOutputs = info_.outputs > 0 ? 1 : 0;
-        data.inputs = info_.inputs > 0 ? &inbus : nullptr;
-        data.outputs = info_.outputs > 0 ? &outbus : nullptr;
+        data.numInputs = static_cast<int32>(in_buses_.size());
+        data.numOutputs = static_cast<int32>(out_buses_.size());
+        data.inputs = in_buses_.empty() ? nullptr : in_buses_.data();
+        data.outputs = out_buses_.empty() ? nullptr : out_buses_.data();
         data.inputEvents = has_event_bus_ ? in_events_ : nullptr;
         data.inputParameterChanges = in_changes_;
         data.outputParameterChanges = out_changes_;
@@ -750,6 +775,14 @@ private:
         for (int32 i = 0; i < nev; ++i) component_->activateBus(kEvent, kInput, i, i == 0);
         has_event_bus_ = nev > 0;
         SpeakerArrangement arr = 0;
+        auto channels = [&](BusDirection dir, int32 n) {
+            std::vector<int32> c(static_cast<size_t>(n), 0);
+            for (int32 i = 0; i < n; ++i)
+                if (processor_->getBusArrangement(dir, i, arr) == kResultOk) c[static_cast<size_t>(i)] = SpeakerArr::getChannelCount(arr);
+            return c;
+        };
+        in_channels_ = channels(kInput, nin);
+        out_channels_ = channels(kOutput, nout);
         info_.inputs = (nin > 0 && processor_->getBusArrangement(kInput, 0, arr) == kResultOk)
                            ? SpeakerArr::getChannelCount(arr) : 0;
         info_.outputs = (nout > 0 && processor_->getBusArrangement(kOutput, 0, arr) == kResultOk)
@@ -772,6 +805,10 @@ private:
     ParamChanges* in_changes_ = nullptr;
     ParamChanges* out_changes_ = nullptr;
     std::vector<float> scratch_;
+    std::vector<int32> in_channels_, out_channels_;   // each audio bus's channels, the main one first
+    std::vector<std::vector<float>> spare_in_, spare_out_;
+    std::vector<std::vector<float*>> spare_in_ptrs_, spare_out_ptrs_;
+    std::vector<AudioBusBuffers> in_buses_, out_buses_;
     PluginInfo info_;
     Ref<IPlugView> view_;
     PlugFrame* frame_ = nullptr;
