@@ -23,20 +23,28 @@ namespace hotload {
 
 using json = nlohmann::json;
 
-std::filesystem::path helper_path() {
-    if (const char* env = std::getenv("JUCE_HOTLOAD_HELPER"); env && *env) return std::filesystem::path(env);
+std::filesystem::path program_folder() {
 #ifdef _WIN32
     std::vector<wchar_t> buf(32768);
     const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
-    return std::filesystem::path(std::wstring(buf.data(), n)).parent_path() / L"juce-hotload-helper.exe";
+    return std::filesystem::path(std::wstring(buf.data(), n)).parent_path();
 #elif defined(__APPLE__)
     std::uint32_t size = 0;
     _NSGetExecutablePath(nullptr, &size);
     std::vector<char> buf(size + 1);
     _NSGetExecutablePath(buf.data(), &size);
-    return std::filesystem::weakly_canonical(std::filesystem::path(buf.data())).parent_path() / "juce-hotload-helper";
+    return std::filesystem::weakly_canonical(std::filesystem::path(buf.data())).parent_path();
 #else
-    return std::filesystem::read_symlink("/proc/self/exe").parent_path() / "juce-hotload-helper";
+    return std::filesystem::read_symlink("/proc/self/exe").parent_path();
+#endif
+}
+
+std::filesystem::path helper_path() {
+    if (const char* env = std::getenv("JUCE_HOTLOAD_HELPER"); env && *env) return std::filesystem::path(env);
+#ifdef _WIN32
+    return program_folder() / L"juce-hotload-helper.exe";
+#else
+    return program_folder() / "juce-hotload-helper";
 #endif
 }
 

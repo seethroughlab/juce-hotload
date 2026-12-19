@@ -69,6 +69,17 @@ else()
     target_compile_options(hotload_core PUBLIC -Wall -Wextra)
 endif()
 
+# The patterns that come with juce-hotload (420, by instrument and genre), written at build time into MIDI/ beside
+# the programs; a new user's library starts with them (library.h, bundled_library()).
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+set(JUCE_HOTLOAD_MIDI ${CMAKE_BINARY_DIR}/MIDI)
+add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/midi-library.stamp
+    COMMAND ${CMAKE_COMMAND} -E rm -rf ${JUCE_HOTLOAD_MIDI}
+    COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/make_midi_library.py --out ${JUCE_HOTLOAD_MIDI}
+    COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_BINARY_DIR}/midi-library.stamp
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/make_midi_library.py VERBATIM)
+add_custom_target(midi_library ALL DEPENDS ${CMAKE_BINARY_DIR}/midi-library.stamp)
+
 # The helper: one process per build, loading one plugin. Never linked into the app.
 add_executable(juce-hotload-helper
     helper/main.cpp helper/module.cpp helper/vst3_plugin.cpp helper/vst3_iids.cpp helper/clap_plugin.cpp
@@ -152,10 +163,12 @@ if(APPLE)
     add_custom_target(juce-hotload-bundle ALL
         COMMAND ${CMAKE_COMMAND} -E make_directory ${app}/Contents/Helpers
         COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:juce-hotload> $<TARGET_FILE:juce-hotload-helper> ${app}/Contents/Helpers
+        COMMAND ${CMAKE_COMMAND} -E rm -rf ${app}/Contents/Resources/MIDI
+        COMMAND ${CMAKE_COMMAND} -E copy_directory ${JUCE_HOTLOAD_MIDI} ${app}/Contents/Resources/MIDI
         COMMAND codesign --force -s ${JUCE_HOTLOAD_SIGN_IDENTITY} ${app}/Contents/Helpers/juce-hotload-helper
         COMMAND codesign --force -s ${JUCE_HOTLOAD_SIGN_IDENTITY} ${app}/Contents/Helpers/juce-hotload
         COMMAND codesign --force -s ${JUCE_HOTLOAD_SIGN_IDENTITY} ${app}
-        DEPENDS juce-hotload juce-hotload-helper juce-hotload-app VERBATIM)
+        DEPENDS juce-hotload juce-hotload-helper juce-hotload-app midi_library VERBATIM)
 endif()
 
 include(CTest)
@@ -185,7 +198,6 @@ if(BUILD_TESTING)
     add_library(test_gain_clap MODULE tests/fixtures/gain_clap.cpp)
     target_include_directories(test_gain_clap PRIVATE ${clap_SOURCE_DIR}/include)
     set_target_properties(test_gain_clap PROPERTIES PREFIX "" OUTPUT_NAME "Test Gain" SUFFIX ".clap")
-    find_package(Python3 COMPONENTS Interpreter REQUIRED)
     add_test(NAME helper_tests
         COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/helper_test.py
                 $<TARGET_FILE:juce-hotload-helper> $<TARGET_FILE:test_sine_clap>)
