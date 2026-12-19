@@ -1,5 +1,5 @@
-// juce-hotload's window on macOS. The controls are drawn natively (ui/panel.h, polling the engine's /state as the web
-// page does); the start page, what to play, is still shown with the system's web view. One program, used in two ways:
+// juce-hotload's window on macOS, drawn natively: the start page, what to play (ui/start.h), and the controls
+// (ui/panel.h, polling the engine's /state as the web page elsewhere does). One program, used in two ways:
 //
 // - juce-hotload.app, started with nothing: asks what to play (a plugin project or a built plugin), then runs the
 //   engine, `juce-hotload play --json --attached`, from Contents/Helpers and shows its controls. The engine is a
@@ -12,10 +12,10 @@
 // the keyboard; $JUCE_HOTLOAD_APP_ARGS are more arguments for the engine.
 #import <Cocoa/Cocoa.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
-#import <WebKit/WebKit.h>
 
 #include "gui/mac/view.h"
 #include "ui/panel.h"
+#include "ui/start.h"
 #include "ui/theme.h"
 
 #include <csignal>
@@ -25,22 +25,6 @@
 #include <string_view>
 #include <unistd.h>
 
-static NSString* const kStartPage = @R"PAGE(<!doctype html><html lang="en"><head><meta charset="utf-8"><title>juce-hotload</title><style>
-:root{--bg:#1c1d20;--card:#2a2c31;--ink:#e6e7e9;--dim:#a3a7ad;--line:#3a3d42;--mine:#ffd43b}
-*{box-sizing:border-box;min-width:0}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 -apple-system,"Helvetica Neue",Arial,sans-serif}
-main{max-width:640px;margin:0 auto;padding:64px 28px}h1{font-size:30px;line-height:1.05;margin:0 0 8px}h2{font-size:16px;margin:36px 0 10px}
-p{margin:0 0 20px;color:var(--dim)}button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:12px 16px;cursor:pointer;display:block;width:100%;text-align:left;margin:0 0 6px;overflow-wrap:anywhere}
-button:hover{border-color:#6a6f77}:focus-visible{outline:2px solid #6aa8ff;outline-offset:1px}small{display:block;color:var(--dim);font-size:14px}
-#open{background:var(--mine);color:#141414;border-color:var(--mine);font-weight:600}#say{background:#15161a;color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:12px 16px;white-space:pre-wrap;overflow-wrap:anywhere;margin:0 0 20px;max-height:240px;overflow:auto}
-</style></head><body><main><h1 id="title"></h1><p id="about"></p><div id="say" role="status" hidden></div><div id="choices"></div><button id="open">Open…</button>
-<section id="recent" hidden><h2>Recent</h2><div id="list"></div></section></main><script>{
-const $=i=>document.getElementById(i),send=m=>webkit.messageHandlers.app.postMessage(m),D=/*DATA*/null;
-const row=(t,s,m)=>{const b=document.createElement('button');b.textContent=t;if(s){const x=document.createElement('small');x.textContent=s;b.append(x)}b.onclick=()=>send(m);return b};
-$('title').textContent=D.title;$('about').textContent=D.about;$('open').hidden=D.busy;$('open').onclick=()=>send({open:true});
-if(D.message){$('say').textContent=D.message;$('say').hidden=false}
-for(const p of D.choices)$('choices').append(row(p,'',{path:D.path,plugin:p}));
-if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$('list').append(row(r.name,r.where,{path:r.path}))}
-}</script></body></html>)PAGE";
 
 
 // The controls' view: the panel drawn by the GUI base, a search field over it, and MIDI files dropped on it.
@@ -72,8 +56,7 @@ if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$(
 }
 @end
 
-@interface Controls : NSObject <NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, WKUIDelegate,
-                                WKNavigationDelegate, WKScriptMessageHandler, NSTextFieldDelegate>
+@interface Controls : NSObject <NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, NSTextFieldDelegate>
 @property(strong) NSURL* url;          // where the controls are; nil while the start page is shown
 @property BOOL standalone;             // the app, not a terminal session's window
 @property(strong) NSTask* engine;
@@ -84,7 +67,7 @@ if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$(
 @property(strong) NSString* pending;   // asked for before the window was there
 @property(strong) id<NSObject> awake;
 @property(strong) NSWindow* window;
-@property(strong) WKWebView* web;
+@property(strong) STLGuiView* startView;   // what to play (the app only)
 @property(strong) PanelView* view;          // the controls, once an engine's are there
 @property(strong) NSTextField* search;
 @property(strong) NSTextField* tempo;       // while the tempo is being typed
@@ -95,15 +78,21 @@ if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$(
 
 @implementation Controls {
     std::unique_ptr<hotload::ui::Panel> panel_;
+    std::unique_ptr<hotload::ui::StartPage> start_;
 }
 - (void)applicationDidFinishLaunching:(NSNotification*)note {
-    WKWebViewConfiguration* config = [WKWebViewConfiguration new];
-    config.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
-    if (self.standalone) [config.userContentController addScriptMessageHandler:self name:@"app"];
-    self.web = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 1240, 860) configuration:config];
-    self.web.UIDelegate = self;
-    self.web.navigationDelegate = self;
-    self.window = [[NSWindow alloc] initWithContentRect:self.web.frame
+    hotload::ui::install_theme();
+    const NSRect frame = NSMakeRect(0, 0, 1240, 860);
+    if (self.standalone) {
+        start_ = std::make_unique<hotload::ui::StartPage>();
+        __weak Controls* weak = self;
+        start_->open = [weak] { [weak openDocument:nil]; };
+        start_->play = [weak](const std::string& path, const std::string& plugin) {
+            [weak play:@(path.c_str()) plugin:plugin.empty() ? nil : @(plugin.c_str())];
+        };
+        self.startView = [[STLGuiView alloc] initWithFrame:frame delegate:start_.get() fontSize:15.f];
+    }
+    self.window = [[NSWindow alloc] initWithContentRect:frame
                                               styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                                         NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
                                                 backing:NSBackingStoreBuffered
@@ -111,15 +100,13 @@ if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$(
     self.window.releasedWhenClosed = NO;
     self.window.delegate = self;
     self.window.title = @"juce-hotload";
-    // Dark, as the pages are: the title bar too, and nothing white before a page has drawn.
+    // Dark, as the views are: the title bar too.
     NSColor* ground = [NSColor colorWithSRGBRed:0x1c / 255.0 green:0x1d / 255.0 blue:0x20 / 255.0 alpha:1];
     self.window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     self.window.backgroundColor = ground;
-    self.web.underPageBackgroundColor = ground;
     self.window.contentMinSize = NSMakeSize(520, 400);
-    self.window.contentView = self.web;
+    if (self.startView) self.window.contentView = self.startView;
     [self.window center];
-    [self.web addObserver:self forKeyPath:@"title" options:NSKeyValueObservingOptionNew context:nil];
     if (!self.standalone) [self showControls];
     else if (self.pending) [self play:self.pending plugin:nil];
     else [self showStart:nil choices:@[]];
@@ -127,16 +114,9 @@ if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$(
         [self.window orderFrontRegardless];   // a hidden one is not drawn
         NSString* file = @(png);
         [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer*) {
-            if (self.window.contentView == self.view) {
-                [[[self.view imageAtScale:2] representationUsingType:NSBitmapImageFileTypePNG properties:@{}]
-                    writeToFile:file atomically:YES];
-                return;
-            }
-            [self.web takeSnapshotWithConfiguration:nil completionHandler:^(NSImage* image, NSError*) {
-                if (!image) return;
-                NSBitmapImageRep* bits = [NSBitmapImageRep imageRepWithData:image.TIFFRepresentation];
-                [[bits representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:file atomically:YES];
-            }];
+            STLGuiView* shown = self.window.contentView == self.view ? self.view : self.startView;
+            [[[shown imageAtScale:2] representationUsingType:NSBitmapImageFileTypePNG properties:@{}]
+                writeToFile:file atomically:YES];
         }];
         return;
     }
@@ -146,9 +126,6 @@ if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$(
 - (void)show {
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
-}
-- (void)observeValueForKeyPath:(NSString*)path ofObject:(id)object change:(NSDictionary*)change context:(void*)context {
-    if (self.web.title.length && self.window.contentView == self.web) self.window.title = self.web.title;
 }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication*)app { return !self.standalone; }
 - (BOOL)applicationShouldHandleReopen:(NSApplication*)app hasVisibleWindows:(BOOL)visible {
@@ -195,23 +172,27 @@ if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$(
 - (void)page:(NSDictionary*)data {
     self.url = nil;
     ++self.polls;   // no more polling of the controls that were shown
-    self.window.contentView = self.web;
-    NSData* json = [NSJSONSerialization dataWithJSONObject:data options:0 error:nil];
-    NSString* text = [[[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding]
-        stringByReplacingOccurrencesOfString:@"<" withString:@"\\u003c"];
-    [self.web loadHTMLString:[kStartPage stringByReplacingOccurrencesOfString:@"/*DATA*/null" withString:text] baseURL:nil];
+    auto text = [](id v) { return std::string([v isKindOfClass:NSString.class] ? [v UTF8String] : ""); };
+    hotload::ui::StartPage::Page page;
+    page.title = text(data[@"title"]);
+    page.about = text(data[@"about"]);
+    page.message = text(data[@"message"]);
+    page.path = text(data[@"path"]);
+    page.busy = [data[@"busy"] boolValue];
+    for (id c in data[@"choices"]) page.choices.push_back(text(c));
+    for (NSDictionary* r in data[@"recent"])
+        page.recent.push_back({ text(r[@"name"]), text(r[@"where"]), text(r[@"path"]) });
+    start_->show(std::move(page));
+    self.window.title = @"juce-hotload";
+    self.window.contentView = self.startView;
+    [self.window makeFirstResponder:self.startView];   // the arrows and Return
+    [self.startView redraw];
 }
 - (void)showStart:(NSString*)message choices:(NSArray<NSString*>*)choices {
     [self page:@{@"title": choices.count ? @"Which plugin?" : @"What shall we play?",
                  @"about": choices.count ? @"This project makes several."
                      : @"Open your plugin project's folder (built once with CMake), or a built .vst3 or .clap. It plays, and every new build is swapped in while it does.",
                  @"message": message ?: @"", @"choices": choices, @"path": self.playing ?: @"", @"busy": @NO, @"recent": [self recent]}];
-}
-- (void)userContentController:(WKUserContentController*)c didReceiveScriptMessage:(WKScriptMessage*)message {
-    NSDictionary* m = message.body;
-    if (!message.frameInfo.mainFrame || ![m isKindOfClass:NSDictionary.class]) return;
-    if (m[@"open"]) [self openDocument:nil];
-    else if ([m[@"path"] isKindOfClass:NSString.class]) [self play:m[@"path"] plugin:m[@"plugin"]];
 }
 - (void)openDocument:(id)sender {
     [self show];
@@ -236,7 +217,7 @@ if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$(
 - (void)application:(NSApplication*)app openURLs:(NSArray<NSURL*>*)urls {
     NSString* path = urls.firstObject.path;
     if (!path || !self.standalone) return;
-    if (!self.web) self.pending = path;
+    if (!self.window) self.pending = path;
     else [self play:path plugin:nil];
 }
 // Runs `then` once no engine is running, stopping (and so saving) the one that is.
@@ -374,7 +355,7 @@ if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$(
     hotload::ui::install_theme();
     panel_ = std::make_unique<hotload::ui::Panel>();
     hotload::ui::Panel* p = panel_.get();
-    self.view = [[PanelView alloc] initWithFrame:self.web.frame delegate:p fontSize:15.f];
+    self.view = [[PanelView alloc] initWithFrame:self.window.contentView.frame delegate:p fontSize:15.f];
     [self.view registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
     __weak Controls* weak = self;
     self.view.dropped = ^(NSArray<NSURL*>* urls) { [weak sendMidi:urls]; };
@@ -584,22 +565,6 @@ if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$(
         _exit(0);   // asked, or there is nobody left to ask
     }] resume];
     return NSTerminateLater;
-}
-// Only the controls are ever shown here.
-- (void)webView:(WKWebView*)web decidePolicyForNavigationAction:(WKNavigationAction*)action
-    decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
-    NSURL* to = action.request.URL;
-    if (self.standalone && [to.scheme isEqual:@"about"]) return decide(WKNavigationActionPolicyAllow);   // the start page
-    decide([to.host isEqual:self.url.host] && [to.port isEqual:self.url.port] ? WKNavigationActionPolicyAllow
-                                                                              : WKNavigationActionPolicyCancel);
-}
-- (void)webView:(WKWebView*)web runOpenPanelWithParameters:(WKOpenPanelParameters*)parameters
-    initiatedByFrame:(WKFrameInfo*)frame completionHandler:(void (^)(NSArray<NSURL*>*))done {
-    NSOpenPanel* panel = [NSOpenPanel openPanel];
-    panel.allowsMultipleSelection = parameters.allowsMultipleSelection;
-    [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse r) {
-        done(r == NSModalResponseOK ? panel.URLs : nil);
-    }];
 }
 @end
 

@@ -6,6 +6,7 @@
 #include "ui/list.h"
 #include "ui/notes.h"
 #include "ui/panel.h"
+#include "ui/start.h"
 #include "gui/renderer_2d.h"
 #include "gui/theme.h"
 #include "ui/theme.h"
@@ -437,6 +438,74 @@ int main() {
                 shown.draw(r, 1240, 800);
                 r.end();
                 CHECK(c2.save(path));
+            }
+        }
+
+        // --- the start page ---
+        {
+            hotload::ui::StartPage start;
+            int opened = 0;
+            std::string played, plugin;
+            start.open = [&] { ++opened; };
+            start.play = [&](const std::string& path, const std::string& p) { played = path, plugin = p; };
+            hotload::ui::StartPage::Page pg;
+            pg.title = "What shall we play?";
+            pg.about = "Open your plugin project's folder (built once with CMake), or a built .vst3 or .clap. It plays, "
+                       "and every new build is swapped in while it does.";
+            pg.message = "CMake Error at CMakeLists.txt:12 (add_subdirectory):\n  The source directory\n\n    /x/JUCE\n\n"
+                         "  does not contain a CMakeLists.txt file.";
+            pg.recent = { { "xenokit", "~/Developer", "/Users/x/Developer/xenokit" },
+                          { "MyDelay", "~/Developer/plugins", "/Users/x/Developer/plugins/MyDelay" } };
+            start.show(pg);
+            Canvas c(900, 760, 2);
+            auto redraw = [&] {
+                r.begin(c.ctx, 900, 760);
+                start.draw(r, 900, 760);
+                r.end();
+            };
+            redraw();
+            // The column is 640 wide, in the middle; Open… is the first button, under the message.
+            gui::PointerEvent e;
+            e.x = 450;
+            e.y = 300;
+            int y = 0;
+            for (int at = 100; at < 760 && !opened; at += 4) {   // find Open… by clicking down the column
+                e.y = at;
+                if (start.pointer_down(e)) y = at;
+            }
+            CHECK(opened == 1 && played.empty());
+            for (int at = y + 60; at < 760 && played.empty(); at += 4) {   // past Open…, 46 high
+                e.y = at;
+                start.pointer_down(e);
+            }
+            CHECK(played == "/Users/x/Developer/xenokit" && plugin.empty());
+            // The keyboard: Down goes to Open…, then to the projects; Return chooses.
+            played.clear();
+            gui::KeyEvent k;
+            k.key = gui::Key::Down;
+            CHECK(start.key_down(k) && start.key_down(k) && start.key_down(k));
+            k.key = gui::Key::Return;
+            CHECK(start.key_down(k) && played == "/Users/x/Developer/plugins/MyDelay");
+            // A project that makes several: its plugins first, each played with its name.
+            hotload::ui::StartPage::Page several;
+            several.title = "Which plugin?";
+            several.choices = { "Synth", "Delay" };
+            several.path = "/p/proj";
+            start.show(several);
+            redraw();
+            k.key = gui::Key::Down;
+            start.key_down(k);
+            start.key_down(k);
+            k.key = gui::Key::Return;
+            CHECK(start.key_down(k) && played == "/p/proj" && plugin == "Delay");
+            // Return with nothing chosen opens, as the yellow button.
+            start.show(several);
+            redraw();
+            CHECK(start.key_down(k) && opened == 2);
+            if (const char* path = std::getenv("JUCE_HOTLOAD_START")) {
+                start.show(pg);
+                redraw();
+                CHECK(c.save(path));
             }
         }
 
