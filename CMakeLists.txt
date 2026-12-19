@@ -117,6 +117,15 @@ elseif(WIN32)
     target_link_libraries(hotload_panel PRIVATE winmm shell32 ws2_32)
 endif()
 
+if(APPLE)
+    # The GUI: files copied from Antiphon's GUI base (third_party/stl_gui, MIT; see its README for what needs what)
+    # and juce-hotload's own controls and theme (ui/).
+    add_library(hotload_gui STATIC third_party/stl_gui/gui/mac/renderer_2d.mm third_party/stl_gui/gui/mac/view.mm)
+    target_include_directories(hotload_gui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stl_gui ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_options(hotload_gui PRIVATE -fobjc-arc)
+    target_link_libraries(hotload_gui PUBLIC "-framework Cocoa" "-framework CoreText")
+endif()
+
 add_executable(juce-hotload src/main.cpp)
 target_link_libraries(juce-hotload PRIVATE hotload_panel)
 target_link_libraries(juce-hotload PRIVATE hotload_live)
@@ -153,6 +162,14 @@ if(BUILD_TESTING)
     add_executable(hotload_tests tests/test_main.cpp)
     target_link_libraries(hotload_tests PRIVATE hotload_live)
     add_test(NAME hotload_tests COMMAND hotload_tests)
+    if(APPLE)
+        # The GUI's controls: their geometry and what they draw, offscreen. JUCE_HOTLOAD_GALLERY=<png> also draws
+        # the whole window to look at.
+        add_executable(test_gui_controls tests/test_gui_controls.mm)
+        target_compile_options(test_gui_controls PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+        target_link_libraries(test_gui_controls PRIVATE hotload_gui)
+        add_test(NAME gui_tests COMMAND test_gui_controls)
+    endif()
 
     # A tiny CLAP synth for the helper's tests: a plain file named .clap, as on Windows.
     add_library(test_sine_clap MODULE tests/fixtures/sine_clap.cpp)
