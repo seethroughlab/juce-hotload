@@ -60,14 +60,22 @@ std::vector<Notice> Session::take_notices() {
     return out;
 }
 
-std::unique_ptr<Running> Session::launch(const fs::path& bundle, bool copy, std::string* error) {
+std::unique_ptr<Running> Session::launch(const fs::path& bundle, bool copy, std::string* error, const std::string& id) {
     auto r = std::make_unique<Running>();
     r->source = bundle;
     r->copy = copy ? copies_->copy(bundle, error) : bundle;
     if (r->copy.empty()) return nullptr;
     r->helper = std::make_unique<HelperProcess>();
     if (!r->helper->start(helper_path(), error)) return nullptr;
-    auto loaded = r->helper->call({{"cmd", "load"}, {"path", utf8(r->copy)}}, 60000);
+    auto loaded = r->helper->call({{"cmd", "load"}, {"path", utf8(r->copy)}, {"plugin_id", id}}, 60000);
+    if (!id.empty() && loaded && !loaded->value("ok", false) &&
+        error_of(loaded, "").find("no plugin with ID") != std::string::npos) {
+        // The bundle no longer has that plugin (a remembered ID from another version): its first, as before IDs.
+        r->helper->stop();
+        r->helper = std::make_unique<HelperProcess>();
+        if (!r->helper->start(helper_path(), error)) return nullptr;
+        loaded = r->helper->call({{"cmd", "load"}, {"path", utf8(r->copy)}}, 60000);
+    }
     if (!loaded || !loaded->value("ok", false)) {
         *error = "the plugin did not load: " + error_of(loaded, "unknown error");
         r->helper->stop();
@@ -101,11 +109,11 @@ std::string Effect::format() const {
 // One effect in its own helper, given its state from last time (the first remembered entry not in the chain
 // with its path and ID), attached.
 bool Session::load_effect(const fs::path& path, Effect* e, std::string* state, json* remembered,
-                          std::string* error, bool instrument) {
+                          std::string* error, bool instrument, const std::string& id) {
     e->path = path;
     *state = "fresh";
     *remembered = nullptr;
-    e->run = launch(path, false, error);
+    e->run = launch(path, false, error, id);
     if (!e->run) return false;
     e->id = e->run->info.value("id", std::string());
     e->name = name_of(e->run->info, "the effect");
@@ -147,11 +155,14 @@ bool Session::load_effect(const fs::path& path, Effect* e, std::string* state, j
 // left out of the chain.
 void Session::load_effects() {
     std::vector<fs::path> paths = so_.effects;
+    std::vector<std::string> ids(paths.size());   // which plugin of each bundle; empty: the first
     const bool restoring = paths.empty() && so_.restore_chain;
     if (restoring)
         for (const auto& r : stash_)
-            if (r.is_object() && r.value("in_chain", false) && !r.value("path", std::string()).empty())
+            if (r.is_object() && r.value("in_chain", false) && !r.value("path", std::string()).empty()) {
                 paths.push_back(from_utf8(r.value("path", std::string())));
+                ids.push_back(r.value("id", std::string()));
+            }
     for (std::size_t i = 0; i < paths.size(); ++i) {
         Effect e;
         const std::string label = "Effect " + std::to_string(i + 1) + " (" + utf8(paths[i].filename()) + ")";
@@ -161,7 +172,7 @@ void Session::load_effects() {
         if (effects_.size() >= static_cast<std::size_t>(kMaxEffects))
             error = "at most " + std::to_string(kMaxEffects) + " effects";
         else
-            ok = load_effect(paths[i], &e, &state, &remembered, &error);
+            ok = load_effect(paths[i], &e, &state, &remembered, &error, false, ids[i]);
         if (!ok) {
             notice({{"event", "effect_failed"}, {"index", i + 1}, {"path", utf8(paths[i])}, {"error", error}},
                    label + " did not load (" + error + "); playing without it.");
@@ -194,7 +205,8 @@ void Session::load_instrument() {
     auto e = std::make_unique<Effect>();
     std::string error, state;
     json remembered;
-    if (!load_effect(path, e.get(), &state, &remembered, &error, true)) {
+    const std::string id = so_.instrument.empty() && known ? was.value("id", std::string()) : std::string();
+    if (!load_effect(path, e.get(), &state, &remembered, &error, true, id)) {
         notice({{"event", "instrument_failed"}, {"path", utf8(path)}, {"error", error}},
                "The instrument " + utf8(path.filename()) + " did not load (" + error + "); playing without it.");
         return;
@@ -648,7 +660,7 @@ void Session::changed() {
     last_remember_ = std::chrono::steady_clock::now();
 }
 
-bool Session::add_effect(const fs::path& bundle, std::size_t at, std::string* error) {
+bool Session::add_effect(const fs::path& bundle, std::size_t at, std::string* error, const std::string& id) {
     if (!started_) {
         *error = "nothing is playing yet";
         return false;
@@ -665,7 +677,7 @@ bool Session::add_effect(const fs::path& bundle, std::size_t at, std::string* er
     Effect e;
     std::string state;
     json remembered;
-    if (!load_effect(bundle, &e, &state, &remembered, error)) return false;
+    if (!load_effect(bundle, &e, &state, &remembered, error, false, id)) return false;
     e.slot = slot;
     e.last_answer = std::chrono::steady_clock::now();
     at = std::min(at, effects_.size());
@@ -706,7 +718,7 @@ void Session::stash(const Effect& e) {
                                        {"state", e.state}, {"window", e.frame}});
 }
 
-bool Session::set_instrument(const fs::path& bundle, std::string* error) {
+bool Session::set_instrument(const fs::path& bundle, std::string* error, const std::string& id) {
     if (!started_ || !current_) {
         *error = "nothing is playing yet";
         return false;
@@ -724,7 +736,7 @@ bool Session::set_instrument(const fs::path& bundle, std::string* error) {
     std::string state;
     json remembered;
     if (instrument_) save_effect(*instrument_);
-    if (!load_effect(bundle, e.get(), &state, &remembered, error, true)) return false;
+    if (!load_effect(bundle, e.get(), &state, &remembered, error, true, id)) return false;
     e->slot = slot;
     e->last_answer = std::chrono::steady_clock::now();
     LiveTarget added[kSlots] = {};

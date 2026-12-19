@@ -81,6 +81,17 @@ public:
 
 // Loads the plugin in `bundle` (a .vst3 or .clap folder, or a single .vst3/.clap file). `id` picks one plugin when
 // the bundle holds several; empty takes the first.
+// One plugin a bundle offers, as its factory describes it: nothing is created. `categories` is the VST3
+// sub-categories ("Fx|Reverb") or the CLAP features joined the same way ("audio-effect|reverb|stereo").
+struct PluginClass {
+    std::string name, vendor, version, id, categories;
+    bool instrument = false;
+    bool drums = false;
+};
+// The plugins in a bundle. The module stays loaded: call these in a helper that then exits.
+bool describe_vst3(const std::string& bundle, std::vector<PluginClass>* out, std::string* error);
+bool describe_clap(const std::string& bundle, std::vector<PluginClass>* out, std::string* error);
+
 std::unique_ptr<Plugin> load_vst3(const std::string& bundle, const std::string& id, std::string* error);
 std::unique_ptr<Plugin> load_clap(const std::string& bundle, const std::string& id, std::string* error);
 

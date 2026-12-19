@@ -45,6 +45,14 @@ helper**, **played live**, **reloaded on every build**, with **the plugin's wind
   feeds your plugin through your plugin and its effects to the output, with each one's CPU and a level meter. Add,
   bypass, move and remove effects there, and play drums or notes from it. Everything on it is also a typed command.
   `--no-panel` leaves it out. Space pauses and plays, there or in a plugin's window (unless the plugin uses space).
+- **Has a browser of your plugins.** The window's **Plugins** side (or **+ Add effect** in the chain) lists your
+  installed effects by category (Reverb, Delay, Dynamics…), with the ones you added recently and the ones you
+  starred. Double-click one to add it, or drag it to a place in the chain; with an effect, **Instruments** lists
+  what can play into it. To sort them, juce-hotload reads each plugin's description once, each in its own helper
+  so one that crashes takes nothing with it, and keeps what it read for next time. Many plugins say only that they
+  are an effect, so the category often comes from the name; the rest are under Other. `juce-hotload plugins` lists
+  them all. A bundle that holds several plugins (Serum 2 and Serum 2 FX) lists each; typed, `add Serum2 --id ID`
+  picks one, with the ID `juce-hotload plugins --json` shows.
 - **Hears your keyboard and pads.** Notes from every MIDI device play on top of the beat (`groove none` for just
   you); plug one in at any time. `midi` lists them, `midi 2` hears only that one, `midi off` none. Notes only for
   now: no pitch bend, aftertouch or controllers.

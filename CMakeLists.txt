@@ -91,7 +91,7 @@ else()
     target_compile_options(juce-hotload-helper PRIVATE -Wall -Wextra)
 endif()
 
-add_library(hotload_live STATIC src/live.cpp src/pattern.cpp src/grooves.cpp src/groove_control.cpp src/midi_file.cpp src/library.cpp src/keep.cpp src/helper_process.cpp src/session.cpp src/miniaudio_impl.c)
+add_library(hotload_live STATIC src/live.cpp src/pattern.cpp src/grooves.cpp src/groove_control.cpp src/midi_file.cpp src/library.cpp src/keep.cpp src/helper_process.cpp src/plugin_index.cpp src/session.cpp src/miniaudio_impl.c)
 target_include_directories(hotload_live PUBLIC src PRIVATE ${miniaudio_SOURCE_DIR})
 target_link_libraries(hotload_live PUBLIC hotload_core hotload_ipc nlohmann_json::nlohmann_json)
 if(APPLE)
@@ -117,6 +117,16 @@ elseif(WIN32)
     target_link_libraries(hotload_panel PRIVATE winmm shell32 ws2_32)
 endif()
 
+if(APPLE)
+    # The GUI: files copied from Antiphon's GUI base (third_party/stl_gui, MIT; see its README for what needs what)
+    # and juce-hotload's own controls and theme (ui/).
+    add_library(hotload_gui STATIC third_party/stl_gui/gui/mac/renderer_2d.mm third_party/stl_gui/gui/mac/view.mm
+        ui/panel.cpp ui/start.cpp)
+    target_include_directories(hotload_gui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stl_gui ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_options(hotload_gui PRIVATE -fobjc-arc)
+    target_link_libraries(hotload_gui PUBLIC nlohmann_json::nlohmann_json "-framework Cocoa" "-framework CoreText")
+endif()
+
 add_executable(juce-hotload src/main.cpp)
 target_link_libraries(juce-hotload PRIVATE hotload_panel)
 target_link_libraries(juce-hotload PRIVATE hotload_live)
@@ -126,7 +136,7 @@ if(APPLE)
     add_executable(juce-hotload-window window/main.mm)
     set_target_properties(juce-hotload-window PROPERTIES LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/window/Info.plist)
     target_compile_options(juce-hotload-window PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
-    target_link_libraries(juce-hotload-window PRIVATE "-framework Cocoa" "-framework WebKit"
+    target_link_libraries(juce-hotload-window PRIVATE hotload_gui "-framework Cocoa" "-framework UniformTypeIdentifiers"
         "-Wl,-sectcreate,__TEXT,__info_plist,${CMAKE_CURRENT_SOURCE_DIR}/window/Info.plist")
     add_dependencies(juce-hotload juce-hotload-window)
 
@@ -137,7 +147,7 @@ if(APPLE)
     set_target_properties(juce-hotload-app PROPERTIES OUTPUT_NAME juce-hotload
         MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/window/App.plist.in)
     target_compile_options(juce-hotload-app PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
-    target_link_libraries(juce-hotload-app PRIVATE "-framework Cocoa" "-framework WebKit")
+    target_link_libraries(juce-hotload-app PRIVATE hotload_gui "-framework Cocoa" "-framework UniformTypeIdentifiers")
     set(app $<TARGET_BUNDLE_DIR:juce-hotload-app>)
     add_custom_target(juce-hotload-bundle ALL
         COMMAND ${CMAKE_COMMAND} -E make_directory ${app}/Contents/Helpers
@@ -153,6 +163,14 @@ if(BUILD_TESTING)
     add_executable(hotload_tests tests/test_main.cpp)
     target_link_libraries(hotload_tests PRIVATE hotload_live)
     add_test(NAME hotload_tests COMMAND hotload_tests)
+    if(APPLE)
+        # The GUI's controls: their geometry and what they draw, offscreen. JUCE_HOTLOAD_GALLERY=<png> also draws
+        # the whole window to look at.
+        add_executable(test_gui_controls tests/test_gui_controls.mm)
+        target_compile_options(test_gui_controls PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+        target_link_libraries(test_gui_controls PRIVATE hotload_gui)
+        add_test(NAME gui_tests COMMAND test_gui_controls)
+    endif()
 
     # A tiny CLAP synth for the helper's tests: a plain file named .clap, as on Windows.
     add_library(test_sine_clap MODULE tests/fixtures/sine_clap.cpp)

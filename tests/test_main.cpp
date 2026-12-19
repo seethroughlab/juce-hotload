@@ -23,6 +23,7 @@
 #include "library.h"
 #include "midi_file.h"
 #include "pattern.h"
+#include "plugin_index.h"
 #include "watch.h"
 
 namespace {
@@ -356,6 +357,25 @@ void test_shared_audio() {
 }
 
 // Every groove is well formed, plays only the eight core drum notes, and varies without doubling a hit.
+void test_plugin_category() {
+    CHECK(plugin_category("Fx|Reverb", "Room", false) == "Reverb");
+    CHECK(plugin_category("Fx|Spatial", "kHs Reverb", false) == "Reverb");          // the name, over a vague tag
+    CHECK(plugin_category("Fx|Spatial", "kHs Stereo", false) == "Stereo & utility");
+    CHECK(plugin_category("Fx", "kHs Trance Gate", false) == "Modulation");        // not dynamics
+    CHECK(plugin_category("Fx", "kHs Gate", false) == "Dynamics");
+    CHECK(plugin_category("Fx", "kHs Phase Distortion", false) == "Distortion");   // not modulation
+    CHECK(plugin_category("Fx", "TDR Nova", false) == "EQ & filter");
+    CHECK(plugin_category("Fx", "ValhallaSupermassive", false) == "Other");
+    CHECK(plugin_category("audio-effect|filter|delay|reverb|multi-effects", "Surge XT Effects", false) == "Multi-effect");
+    CHECK(plugin_category("audio-effect|delay|stereo", "Echoes", false) == "Delay");
+    CHECK(plugin_category("Fx|Dynamics", "Squash", false) == "Dynamics");
+    CHECK(plugin_category("Instrument|Synth", "Serum 2", true) == "Synth");
+    CHECK(plugin_category("Instrument|Drum", "Kit", true) == "Drums");
+    CHECK(plugin_category("instrument|sampler", "Thing", true) == "Sampler");
+    CHECK(plugin_category("Instrument", "EZkeys 2", true) == "Keys");
+    CHECK(plugin_category("Instrument", "Chord Tool", true) == "Other");
+}
+
 void test_grooves() {
     CHECK(check_grooves().empty());
     if (!check_grooves().empty()) std::cerr << check_grooves() << "\n";
@@ -603,6 +623,7 @@ int main() {
     test_pattern_schedule();
     test_shared_audio();
     test_build_copies();
+    test_plugin_category();
     test_mac_ninja();
     test_windows_visual_studio();
     test_no_reply_yet();

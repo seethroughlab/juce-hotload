@@ -780,6 +780,59 @@ private:
 
 }   // namespace
 
+bool describe_vst3(const std::string& bundle, std::vector<PluginClass>* out, std::string* error) {
+    auto fail = [&](const std::string& e) {
+        if (error) *error = e;
+        return false;
+    };
+    Module module;
+    if (!open_module(bundle, &module, error)) return false;
+#if defined(__APPLE__)
+    using BundleEntry = bool (*)(void*);
+    auto entry = reinterpret_cast<BundleEntry>(find_symbol(module, "bundleEntry"));
+    if (entry && !entry(module.bundle_ref)) return fail("bundleEntry failed");
+#elif defined(_WIN32)
+    using InitDll = bool (*)();
+    if (auto init = reinterpret_cast<InitDll>(find_symbol(module, "InitDll")); init && !init())
+        return fail("InitDll failed");
+#else
+    using ModuleEntry = bool (*)(void*);
+    if (auto init = reinterpret_cast<ModuleEntry>(find_symbol(module, "ModuleEntry")); init && !init(module.handle))
+        return fail("ModuleEntry failed");
+#endif
+    using GetFactory = IPluginFactory* (*)();
+    auto get_factory = reinterpret_cast<GetFactory>(find_symbol(module, "GetPluginFactory"));
+    if (!get_factory) return fail("not a VST3: no GetPluginFactory in " + module.binary);
+    IPluginFactory* factory = get_factory();
+    if (!factory) return fail("GetPluginFactory returned nothing");
+    std::string factory_vendor;
+    if (PFactoryInfo fi{}; factory->getFactoryInfo(&fi) == kResultOk) factory_vendor = fi.vendor;
+    Ref<IPluginFactory2> f2;
+    query(factory, &f2);
+    for (int32 i = 0, n = factory->countClasses(); i < n; ++i) {
+        PClassInfo ci{};
+        if (factory->getClassInfo(i, &ci) != kResultOk) continue;
+        if (std::strcmp(ci.category, kVstAudioEffectClass) != 0) continue;
+        PluginClass c;
+        c.name = ci.name;
+        c.id = hex_of(ci.cid);
+        if (f2) {
+            PClassInfo2 c2{};
+            if (f2->getClassInfo2(i, &c2) == kResultOk) {
+                c.vendor = c2.vendor;
+                c.version = c2.version;
+                c.categories = c2.subCategories;
+            }
+        }
+        if (c.vendor.empty()) c.vendor = factory_vendor;
+        c.instrument = c.categories.find("Instrument") != std::string::npos;
+        c.drums = c.categories.find("Drum") != std::string::npos;
+        out->push_back(std::move(c));
+    }
+    if (out->empty()) return fail("the bundle has no audio plugin");
+    return true;
+}
+
 std::unique_ptr<Plugin> load_vst3(const std::string& bundle, const std::string& id, std::string* error) {
     auto p = std::make_unique<Vst3Plugin>();
     if (!p->load(bundle, id, error)) return nullptr;

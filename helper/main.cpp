@@ -4,6 +4,7 @@
 //
 // Requests (each may carry "id", echoed in the reply):
 //   {"cmd":"load","path":"/x/My Plugin.vst3","format":"vst3"|"clap","plugin_id":""}
+//   {"cmd":"describe","path":"/x/My Plugin.vst3"}  -> {"plugins":[{name,vendor,version,id,categories,instrument,drums}]}
 //   {"cmd":"render","sample_rate":48000,"block":512,"seconds":2,"tempo":120,"input":"silence"|"sine",
 //    "notes":[{"at":0.0,"length":1.0,"key":60,"velocity":0.8}],"out":"/x/out.wav"}
 //   {"cmd":"save_state"}                 -> {"ok":true,"state":"<base64>"}
@@ -460,6 +461,24 @@ void handle(const std::string& text) {
         if (plugin) detach(*plugin, g.live);
         reply({{"ok", true}}, req);
         return finish();
+    }
+    if (cmd == "describe") {
+        // What the bundle offers, read from its factory without creating anything. Load nothing else after it.
+        const std::string path = req.value("path", "");
+        std::string p = path;
+        while (!p.empty() && (p.back() == '/' || p.back() == '\\')) p.pop_back();
+        std::vector<PluginClass> found;
+        std::string error;
+        const bool ok = ends_with(p, ".clap") ? describe_clap(path, &found, &error) : describe_vst3(path, &found, &error);
+        if (!ok) return fail(error.empty() ? "cannot read the plugin" : error, req);
+        json list = json::array();
+        for (const auto& c : found)
+            list.push_back({{"name", c.name}, {"vendor", c.vendor}, {"version", c.version}, {"id", c.id},
+                            {"categories", c.categories}, {"instrument", c.instrument}, {"drums", c.drums}});
+        reply({{"ok", true}, {"plugins", list}}, req);
+        // Gone at once: some plugins crash in their own teardown (Kontakt's, Guitar Rig's), and nothing here needs it.
+        std::fflush(g_proto);
+        std::_Exit(0);
     }
     if (cmd == "load") {
         if (plugin) return fail("a plugin is already loaded; start a new helper", req);
