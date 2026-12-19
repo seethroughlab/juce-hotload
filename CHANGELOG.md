@@ -1,11 +1,13 @@
 # Changelog
 
-## 0.1.1 (unreleased)
+## 0.1.1 (2026-12-19)
 
 - **Plugins with more than one output or input bus no longer crash** (Sonic Charge Microtonic, for one, with its
   separate drum outputs). Every bus now gets its buffers in each block, as in a DAW; only the main ones are heard.
+- **An example plugin to try it with**: `examples/demo-synth`, a small JUCE synth whose settings worth changing are
+  in one file.
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-19)
 
 The first public release.
 
