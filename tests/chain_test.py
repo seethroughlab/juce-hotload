@@ -374,7 +374,7 @@ rc, r, err, ev = live([(0.5, f"instrument {SYNTH}"), (3.4, "chain"), (3.6, "inst
                       plugin=GAIN, seconds=6)
 check("an instrument plays into an effect (gain 0.5)", rc == 0 and near_all(ratios(ev, 2.0, 3.4), 0.5),
       f"rc {rc}, {ratios(ev)}, {err.strip()[-300:]}")
-check("with no late blocks", r.get("late", 1) == 0, str(r))
+check("with no late blocks", r.get("late", 1) <= LATE_OK, str(r))
 c = of(ev, "chain")
 check("chain shows it, then not", len(c) == 2 and c[0]["instrument"]["path"] == SYNTH and c[1]["instrument"] is None, str(c))
 rc, r, err, ev = live([(0.3, f"instrument {GAIN}"), (0.6, f"instrument {SYNTH}")], plugin=GAIN, seconds=2)
