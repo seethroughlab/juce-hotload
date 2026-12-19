@@ -3,7 +3,7 @@
 //   juce-hotload targets [project-or-build-dir] [--json] [--no-configure]
 //   juce-hotload watch   [project-or-build-dir] [--json] [--no-configure] [--config NAME]
 //                           [--interval MS] [--settle MS]
-//   juce-hotload play    [project-or-build-dir | plugin.vst3 | plugin.clap] [--plugin NAME] [--format vst3|clap]
+//   juce-hotload play    [project-or-build-dir | plugin.vst3 | plugin.clap | plugin.component] [--plugin NAME] [--format vst3|clap|au]
 //                           [--config NAME] [--pattern NAME] [--input SOURCE] [--tempo BPM] [--block FRAMES]
 //                           [--rate HZ] [--seconds N] [--settle MS] [--null-device] [--json]
 //                           [--then EFFECT.vst3|EFFECT.clap]... [--no-window]
@@ -96,7 +96,7 @@ void usage() {
                  "  juce-hotload watch   [project-or-build-dir] [--json] [--no-configure] [--config NAME]\n"
                  "                          [--interval MS] [--settle MS]\n"
                  "  juce-hotload play    [project-or-build-dir | plugin.vst3 | plugin.clap] [--plugin NAME]\n"
-                 "                          [--format vst3|clap] [--config NAME] [--pattern NAME] [--input SOURCE]\n"
+                 "                          [--format vst3|clap|au] [--config NAME] [--pattern NAME] [--input SOURCE]\n"
                  "                          [--tempo BPM] [--block FRAMES] [--rate HZ] [--seconds N] [--settle MS]\n"
                  "                          [--null-device] [--json] [--then EFFECT.vst3|EFFECT.clap]... [--no-window]\n"
                  "    plays the plugin (through the effects), and swaps in each new build as it lands\n"
@@ -339,7 +339,18 @@ double db(double v) { return v > 1e-9 ? 20.0 * std::log10(v) : -180.0; }
 bool is_bundle(const fs::path& p) {
     std::string ext = p.extension().string();
     std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+#ifdef __APPLE__
+    if (ext == ".component") return true;   // an Audio Unit
+#endif
     return ext == ".vst3" || ext == ".clap";
+}
+
+// Whether this computer can play a plugin of this format.
+bool playable(Format f) {
+#ifdef __APPLE__
+    if (f == Format::AU) return true;
+#endif
+    return f == Format::VST3 || f == Format::CLAP;
 }
 
 // The builds `play` follows: one plugin in one format, every configuration of it (or just --config).
@@ -357,7 +368,7 @@ bool pick_from_project(const Options& o, std::vector<Followed>* out) {
     std::vector<Artifact> all;
     for (const auto& [_, list] : arts)
         for (const auto& a : list)
-            if ((a.format == Format::VST3 || a.format == Format::CLAP) && (o.config.empty() || a.config == o.config) &&
+            if (playable(a.format) && (o.config.empty() || a.config == o.config) &&
                 (o.plugin.empty() || a.plugin == o.plugin))
                 all.push_back(a);
     std::vector<std::string> plugins;
@@ -374,11 +385,12 @@ bool pick_from_project(const Options& o, std::vector<Followed>* out) {
         for (const auto& p : plugins) std::cerr << "  " << p << "\n";
         return false;
     }
-    // VST3 unless asked otherwise, or unless there is only CLAP.
+    // VST3 unless asked otherwise, or unless there is none: then CLAP, then an Audio Unit.
+    auto has = [&](Format f) { return std::any_of(all.begin(), all.end(), [f](const Artifact& a) { return a.format == f; }); };
     Format want = Format::VST3;
     if (o.format == "clap") want = Format::CLAP;
-    else if (o.format.empty() && std::none_of(all.begin(), all.end(), [](const Artifact& a) { return a.format == Format::VST3; }))
-        want = Format::CLAP;
+    else if (o.format == "au") want = Format::AU;
+    else if (o.format.empty() && !has(Format::VST3)) want = has(Format::CLAP) ? Format::CLAP : Format::AU;
     for (const auto& a : all) {
         if (a.format != want) continue;
         Followed f{a.bundle, a.plugin + " " + format_name(a.format) + (a.config.empty() ? "" : " " + a.config),
@@ -386,7 +398,8 @@ bool pick_from_project(const Options& o, std::vector<Followed>* out) {
         out->push_back(std::move(f));
     }
     if (out->empty()) {
-        std::cerr << "No " << (want == Format::CLAP ? "CLAP" : "VST3") << " target for " << plugins[0] << ".\n";
+        std::cerr << "No " << format_name(want) << " target for " << plugins[0]
+                  << (want == Format::AU && !playable(Format::AU) ? " (Audio Units play on macOS only)" : "") << ".\n";
         return false;
     }
     return true;

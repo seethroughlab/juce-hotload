@@ -1,7 +1,7 @@
 # juce-hotload
 
 A hot-reload host for JUCE plugin development: open your project once, then every build is picked up and played,
-on macOS and Windows. The host itself works with any VST3 or CLAP plugin; finding your plugin from the project is
+on macOS and Windows. The host itself works with any VST3 or CLAP plugin, and Audio Units on macOS; finding your plugin from the project is
 JUCE-aware.
 
 juce-hotload is an independent community project, not affiliated with or endorsed by JUCE or Raw Material Software.
@@ -37,9 +37,12 @@ computer only.
 - **Notices finished builds.** `watch` reports a build once its files have changed and then stayed still (JUCE
   writes several files, and rewrites `moduleinfo.json` after the link).
 
-- **Loads each build in its own process.** `juce-hotload-helper` loads one VST3 or CLAP, renders it offline, and
+- **Loads each build in its own process.** `juce-hotload-helper` loads one VST3, CLAP or (on macOS) Audio Unit, renders it offline, and
   saves and restores its state, driven by one JSON object per line on stdin/stdout. A new build gets a new helper:
   plugin code is never unloaded in place. Anything the plugin prints goes to stderr, never into the protocol.
+- **Plays Audio Units too (macOS).** `--format au`, or a project that builds only an AU, plays its `.component`.
+  It's loaded straight from the build, registered in the helper's process only, so it's never installed and
+  never cached by macOS between builds.
 - **Loads a copy, never the build itself,** so the build folder is never locked (Windows) or cached (macOS).
 - **Reloads every build while it plays.** `play` follows your project: when a build lands it is copied, loaded
   in a fresh helper, given the plugin's state from the build playing now, and crossfaded in over 30 ms, with the
@@ -194,7 +197,7 @@ so they need no third-party plugin and no sound card (the window tests open real
 - Audio input for effects (they hear a test signal, or an instrument you choose).
 - Pitch bend, mod wheel and other controllers from a MIDI keyboard: only notes for now.
 - Projucer projects: CMake ones only.
-- Audio Units: VST3 and CLAP only.
+- Installed Audio Units in the effect chain: your own plugin can be an Audio Unit, but the chain takes VST3 and CLAP.
 - The native window on Windows: the controls are a page in your browser there.
 - Linux.
 

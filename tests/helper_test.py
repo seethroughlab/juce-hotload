@@ -145,10 +145,52 @@ def test_vst3(exe, vst3):
     check(h.close() == 0, "the helper exits cleanly")
 
 
+# Audio Units, loaded from a bundle without being installed: macOS's own, which every Mac (and CI) has.
+APPLE_AU = "/System/Library/Components/CoreAudio.component"
+
+
+def test_au(exe):
+    h = Helper(exe)
+    r = h.ask(cmd="describe", path=APPLE_AU)
+    ids = [x["id"] for x in r.get("plugins", [])]
+    check(r["ok"] and "aufx lpas appl" in ids and "aumu dls  appl" in ids, "AU: the bundle's units are listed")
+    dls = next((x for x in r.get("plugins", []) if x["id"] == "aumu dls  appl"), {})
+    check(dls.get("instrument") and dls.get("vendor") == "Apple", "AU: an instrument, its vendor from its name")
+
+    h = Helper(exe)
+    r = h.ask(cmd="load", path=APPLE_AU, plugin_id="aufx lpas appl")
+    check(r["ok"], "AU effect loads: %s" % r.get("error", ""))
+    info = r.get("info", {})
+    check(info.get("format") == "AU" and info.get("inputs") == 2 and not info.get("instrument"), "AU effect info")
+    out = h.ask(cmd="render", seconds=1.0, input="sine")
+    check(out["ok"] and out["peak"] > 0.1, "AU effect passes its input (%.3f)" % out.get("peak", 0))
+    saved = h.ask(cmd="save_state")
+    check(saved["ok"] and saved["bytes"] > 0, "AU state saves")
+    back = h.ask(cmd="load_state", state=saved.get("state", ""))
+    check(back["ok"], "and loads again: %s" % back.get("error", ""))
+    check(h.close() == 0, "AU helper exits cleanly")
+
+    h = Helper(exe)
+    r = h.ask(cmd="load", path=APPLE_AU, plugin_id="aumu dls  appl")
+    check(r["ok"] and r["info"]["instrument"], "AU instrument loads: %s" % r.get("error", ""))
+    quiet = h.ask(cmd="render", seconds=0.5)
+    loud = h.ask(cmd="render", seconds=1.0, notes=[{"at": 0.1, "length": 0.5, "key": 60}])
+    check(quiet["ok"] and loud["ok"] and loud["peak"] > 0.01 and loud["peak"] > 10 * quiet["peak"],
+          "AU instrument plays a note (%.4f, silent %.4f)" % (loud.get("peak", 0), quiet.get("peak", 0)))
+    check(h.close() == 0, "AU instrument helper exits cleanly")
+
+    h = Helper(exe)
+    r = h.ask(cmd="load", path=APPLE_AU, plugin_id="aufx none appl")
+    check(not r["ok"] and "no Audio Unit" in r.get("error", ""), "AU: an id the bundle lacks is refused")
+    h.p.kill()
+
+
 def main():
     exe, clap = sys.argv[1], sys.argv[2]
     test_clap(exe, clap)
     test_window(exe, clap)
+    if sys.platform == "darwin":
+        test_au(exe)
     vst3 = sys.argv[3] if len(sys.argv) > 3 else os.environ.get("JUCE_HOTLOAD_TEST_VST3")
     if vst3:
         test_vst3(exe, vst3)

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Audio Units (macOS).** Play your plugin's AU build with `--format au`, or open a project that builds only an
+  AU. Each build is loaded straight from the build folder, never installed, and reloaded like the VST3: settings
+  carried over, its own editor in the plugin window.
+
 ## 0.1.1 (2026-12-19)
 
 - **Plugins with more than one output or input bus no longer crash** (Sonic Charge Microtonic, for one, with its
