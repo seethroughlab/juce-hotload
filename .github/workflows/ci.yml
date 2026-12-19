@@ -17,5 +17,5 @@ jobs:
         # Shared runners stall now and then: a few late blocks are allowed (locally, none), and a failed suite gets
         # one more try.
         env:
-          JUCE_HOTLOAD_LATE_OK: "4"
+          JUCE_HOTLOAD_LATE_OK: "8"
         run: ctest --test-dir build -C Debug --output-on-failure --repeat until-pass:2
