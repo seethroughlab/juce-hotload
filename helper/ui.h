@@ -36,6 +36,8 @@ public:
     virtual void window_resized(int w, int h) = 0;
     // Windows: the window moved to a monitor of another DPI (scale 1 = 96 DPI).
     virtual void window_scale_changed(double scale) = 0;
+    // Space was pressed in the window and the plugin's editor didn't use it (nor a repeat, nor with a modifier).
+    virtual void window_space_pressed() = 0;
 };
 
 class Window {

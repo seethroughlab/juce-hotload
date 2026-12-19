@@ -42,6 +42,13 @@
 #include "ipc.h"
 #include "live.h"
 #include "memory.h"
+#include "groove_control.h"
+#include "grooves.h"
+#include "keep.h"
+#include "library.h"
+#include "midi_file.h"
+#include "midi_in.h"
+#include "panel.h"
 #include "pattern.h"
 #include "session.h"
 #include "watch.h"
@@ -65,6 +72,15 @@ struct Options {
     std::string plugin;    // which plugin of a project with several
     std::string format;    // "vst3" or "clap"; empty: VST3 when there is one
     double tempo = 120;
+    bool tempo_set = false;   // otherwise a groove brings its own
+    bool vary = false;
+    std::string instrument;   // --instrument: before the plugin, when it is an effect
+    std::string midi_file;    // --midi
+    bool fresh = false;       // nothing remembered
+    bool panel = true;        // the controls
+    bool attached = false;    // ends when stdin closes: whoever started it is gone
+    bool browser = false;     // in the browser, not in a window of their own
+    int panel_port = 0;       // any free one
     int block = 256;
     int rate = 48000;
     double seconds = 0;    // 0: until Ctrl-C
@@ -84,14 +100,22 @@ void usage() {
                  "                          [--null-device] [--json] [--then EFFECT.vst3|EFFECT.clap]... [--no-window]\n"
                  "    plays the plugin (through the effects), and swaps in each new build as it lands\n"
                  "    patterns: " << pattern_names() << "\n"
+                 "    a window shows the chain, the notes and the beats (--browser: in your browser; --no-panel: none)\n"
+                 "    --instrument NAME|PATH: an installed instrument played into your effect\n"
+                 "    --fresh: the plugin as it starts, without its settings or the chain from last time\n"
+                 "    --midi FILE: plays a MIDI file, over and over\n"
+                 "    --vary: a groove changes a little on each repeat, with fills\n"
                  "    inputs (for effects): silence, sine, noise, pulse\n"
-                 "    while it plays, type help and Enter for the commands that change the effects\n";
+                 "    while it plays, type help and Enter for the commands: the groove, the tempo, the effects\n"
+                 "  juce-hotload grooves\n"
+                 "    lists the drum grooves\n";
 }
 
 bool parse(int argc, char** argv, Options* o) {
     if (argc < 2) return false;
     o->command = argv[1];
-    if (o->command != "targets" && o->command != "watch" && o->command != "play") return false;
+    if (o->command != "targets" && o->command != "watch" && o->command != "play" && o->command != "grooves")
+        return false;
     bool have_dir = false;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -108,7 +132,15 @@ bool parse(int argc, char** argv, Options* o) {
         else if (a == "--settle") { if (!next(&v)) return false; o->settle_ms = std::max(100, std::atoi(v.c_str())); }
         else if (a == "--pattern") { if (!next(&o->pattern)) return false; }
         else if (a == "--input") { if (!next(&o->input)) return false; }
-        else if (a == "--tempo") { if (!next(&v)) return false; o->tempo = std::clamp(std::atof(v.c_str()), 20.0, 400.0); }
+        else if (a == "--tempo") { if (!next(&v)) return false; o->tempo = std::clamp(std::atof(v.c_str()), 20.0, 400.0); o->tempo_set = true; }
+        else if (a == "--vary") o->vary = true;
+        else if (a == "--instrument") { if (!next(&v)) return false; o->instrument = v; }
+        else if (a == "--midi") { if (!next(&v)) return false; o->midi_file = v; }
+        else if (a == "--fresh") o->fresh = true;
+        else if (a == "--attached") o->attached = true;
+        else if (a == "--browser") o->browser = true;
+        else if (a == "--no-panel") o->panel = false;
+        else if (a == "--panel-port") { if (!next(&v)) return false; o->panel_port = std::atoi(v.c_str()); }
         else if (a == "--block") { if (!next(&v)) return false; o->block = std::clamp(std::atoi(v.c_str()), 16, kMaxFrames); }
         else if (a == "--rate") { if (!next(&v)) return false; o->rate = std::clamp(std::atoi(v.c_str()), 8000, 384000); }
         else if (a == "--seconds") { if (!next(&v)) return false; o->seconds = std::max(0.0, std::atof(v.c_str())); }
@@ -333,6 +365,7 @@ bool pick_from_project(const Options& o, std::vector<Followed>* out) {
         return false;
     }
     if (plugins.size() > 1) {
+        if (o.as_json) std::cout << json{{"event", "choose"}, {"plugins", plugins}}.dump() << std::endl;
         std::cerr << "This project has several plugins; pick one with --plugin:\n";
         for (const auto& p : plugins) std::cerr << "  " << p << "\n";
         return false;
@@ -355,7 +388,13 @@ bool pick_from_project(const Options& o, std::vector<Followed>* out) {
     return true;
 }
 
+std::string g_said;   // the last thing said, for the page
+SessionLog g_log;
+double g_beat = -1;   // where the beat is, for the log
+
 void say(const Options& o, const json& event, const std::string& text) {
+    if (!text.empty()) g_said = text;
+    g_log.line(text, g_beat);
     if (o.as_json) std::cout << event.dump() << std::endl;
     else std::cout << text << std::endl;
 }
@@ -372,7 +411,35 @@ std::string describe(const LoadReport& r) {
 }
 
 // Plays a plugin live, and swaps in each new build as it lands.
-int cmd_play(const Options& o) {
+int cmd_play(Options o) {
+    seed_library();
+    int transpose = 0;   // semitones, for what is not drums
+    // The beat as it was left, unless another is asked for.
+    if (o.pattern.empty() && o.midi_file.empty() && o.input.empty() && !o.fresh) {
+        const json memory = read_memory(memory_file(o.dir));
+        const json was = memory.contains("beat") && memory["beat"].is_object() ? memory["beat"] : json::object();
+        const auto text = [&was](const char* key) {
+            return was.contains(key) && was[key].is_string() ? was[key].get<std::string>() : std::string();
+        };
+        const double tempo = was.contains("tempo") && was["tempo"].is_number() ? was["tempo"].get<double>() : 0;
+        Pattern known;
+        MidiSong readable;
+        std::string error;
+        if (!text("midi").empty()) {
+            if (read_midi(from_utf8(text("midi")), &readable, &error)) o.midi_file = text("midi");
+        } else if (make_pattern(text("pattern"), &known)) {
+            o.pattern = text("pattern");
+        }
+        if (!o.pattern.empty() || !o.midi_file.empty()) {
+            if (was.contains("vary") && was["vary"].is_boolean()) o.vary = o.vary || was["vary"].get<bool>();
+            if (was.contains("transpose") && was["transpose"].is_number_integer())
+                transpose = std::clamp(was["transpose"].get<int>(), -24, 24);
+            if (!o.tempo_set && tempo >= 20 && tempo <= 400) {
+                o.tempo = tempo;
+                o.tempo_set = true;
+            }
+        }
+    }
     std::vector<Followed> followed;
     if (is_bundle(o.dir)) {
         followed.push_back({o.dir, utf8(o.dir.filename()), BuildWatch(std::chrono::milliseconds(o.settle_ms))});
@@ -399,21 +466,61 @@ int cmd_play(const Options& o) {
         std::cerr << "No pattern called " << o.pattern << ". Patterns: " << pattern_names() << "\n";
         return 64;
     }
+    if (const int g = o.pattern.empty() ? -1 : find_groove(o.pattern); g >= 0 && lo.pattern.name == grooves()[size_t(g)].name) {
+        make_groove(o.pattern, o.vary, &lo.pattern);
+        if (!o.tempo_set) lo.tempo = grooves()[size_t(g)].tempo;
+    }
     if (!o.input.empty() && !parse_source(o.input, &lo.source)) {
         std::cerr << "No input called " << o.input << ". Inputs: silence, sine, noise, pulse\n";
         return 64;
     }
 
+    MidiSong song;           // the MIDI file loaded last
+    fs::path song_file;
+    int song_channel = 0;    // 0: all of them
+    if (!o.midi_file.empty()) {
+        std::string error;
+        song_file = from_utf8(o.midi_file);
+        if (!read_midi(song_file, &song, &error)) {
+            std::cerr << "Cannot play " << o.midi_file << ": " << error << "\n";
+            return 66;
+        }
+        lo.pattern = song.pattern();
+        lo.pattern_set = true;
+        if (!o.tempo_set && song.tempo > 0) lo.tempo = song.tempo;
+    }
+    // What plays before any transposing, and what it is in the library.
+    Pattern base = lo.pattern;
+    const auto id_of = [&](const fs::path& file, const std::string& pattern) {
+        if (file.empty()) return pattern;
+        const std::string id = library_id(file);
+        return id.empty() ? utf8(file.stem()) : id;
+    };
+    if (lo.pattern_set && library_pitched(id_of(song_file, lo.pattern.name))) lo.pattern = transposed(lo.pattern, transpose);
+    else if (lo.pattern_set) transpose = 0;
+
     SessionOptions so;
+    if (!o.instrument.empty()) {
+        const auto found = find_installed(o.instrument);
+        if (found.size() != 1) {
+            std::cerr << (found.empty() ? "No installed plugin matches " : "Several plugins match ") << o.instrument << "\n";
+            for (const auto& f : found) std::cerr << "  " << utf8(f) << "\n";
+            return 64;
+        }
+        so.instrument = found[0];
+    }
     so.windows = o.windows;
     for (const auto& e : o.effects) so.effects.push_back(from_utf8(e));
-    so.restore_chain = o.effects.empty();
+    so.fresh = o.fresh;
+    so.restore_chain = o.effects.empty() && !o.fresh;
     so.memory = memory_file(o.dir);
     so.played = utf8(fs::absolute(o.dir));
 
     BuildCopies copies;
     std::unique_ptr<Session> session;
     std::signal(SIGINT, on_interrupt);
+    g_log.open(utf8(fs::weakly_canonical(fs::absolute(o.dir)).stem()));
+    g_log.line("juce-hotload plays " + so.played);
 
     auto tell = [&](const std::vector<Notice>& notices) {
         for (const auto& n : notices)
@@ -424,7 +531,7 @@ int cmd_play(const Options& o) {
     // (Never destroyed: the thread may still be reading when the program ends.)
     static auto& lines_mutex = *new std::mutex;
     static auto& lines = *new std::vector<std::string>;
-    std::thread([] {
+    std::thread([attached = o.attached] {
         const auto push = [](std::string line) {
             while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
             std::lock_guard<std::mutex> lock(lines_mutex);
@@ -449,8 +556,53 @@ int cmd_play(const Options& o) {
         std::string line;
         while (std::getline(std::cin, line)) push(line);
 #endif
+        if (attached) push("quit");
     }).detach();
     bool quit = false;
+    // Notes played by hand, from MIDI devices and the page, go to whatever is playing now.
+    struct Hands {
+        std::mutex lock;
+        LiveHost* host = nullptr;
+        void set(LiveHost* h) {
+            const std::lock_guard<std::mutex> g(lock);
+            host = h;
+        }
+        void note(bool on, int key, float velocity) {
+            const std::lock_guard<std::mutex> g(lock);
+            if (host) host->play_note(on, key, velocity);
+        }
+    } hands;
+    MidiIn midi([&hands](bool on, int key, float velocity) { hands.note(on, key, velocity); });
+    std::string pattern_name = lo.pattern.name;
+    json playing_info;
+    int reloads = 0;
+    double level = 0, plugin_load = 0;   // the output's peak and the plugin's slowest block, lately: for the page
+    std::uint64_t late_seen = 0;
+    GrooveControl groove(o.pattern, o.tempo_set ? o.tempo : 0, o.vary);
+
+    if (!o.midi_file.empty()) groove.other(lo.pattern, song.tempo);
+    // The library as last looked at, and as the page gets it.
+    std::vector<LibraryGroup> lib;
+    json lib_json;
+    auto last_look = std::chrono::steady_clock::now();
+    const auto look = [&] {
+        lib = library();
+        lib_json = json::array();
+        for (const auto& g : lib) {
+            json items = json::array();
+            for (const auto& i : g.items) {
+                json item = {{"id", i.id}, {"name", i.name}};
+                if (!i.genre.empty()) item["genre"] = i.genre;
+                if (!i.about.empty()) item["about"] = i.about;
+                if (i.tempo > 0) item["tempo"] = i.tempo;
+                if (i.builtin) item["builtin"] = true;
+                items.push_back(item);
+            }
+            lib_json.push_back({{"name", g.name}, {"pitched", g.pitched}, {"items", items}});
+        }
+        last_look = std::chrono::steady_clock::now();
+    };
+    look();
 
     auto command_error = [&](const std::string& line, const std::string& error, const json& matches = nullptr) {
         json ev = {{"event", "command_error"}, {"command", line}, {"error", error}};
@@ -460,6 +612,74 @@ int cmd_play(const Options& o) {
             for (const auto& m : matches) text += "\n  " + m.get<std::string>();
         }
         say(o, ev, text);
+    };
+    // Writes the last `seconds` heard, from its first sound, to "<plugin> <name>.wav". Returns its length; 0 (and why)
+    // when there is nothing.
+    const auto keep_audio = [&](double seconds, const std::string& name, fs::path* file, std::string* why) {
+        std::vector<float> x = session->host().heard(seconds);
+        const auto sounds = [](float v) { return std::fabs(v) > 1e-4f; };
+        const auto first = std::find_if(x.begin(), x.end(), sounds);
+        if (first == x.end()) {
+            *why = "Nothing has been heard yet";
+            return 0.0;
+        }
+        x.erase(x.begin(), first - (first - x.begin()) % 2);
+        std::string plugin = playing_info.value("name", std::string("Plugin"));
+        for (char& c : plugin)
+            if (static_cast<unsigned char>(c) < 32 || std::string("/\\<>:\"|?*").find(c) != std::string::npos) c = '_';
+        *file = recordings_folder() / from_utf8(plugin + " " + name + ".wav");
+        const int sr = session->host().sample_rate();
+        return write_wav24(*file, x, sr, why) ? double(x.size() / 2) / sr : 0.0;
+    };
+    // The installed plugin meant by `name`; false (and told) when there is none, or several.
+    auto installed = [&](const std::string& line, std::string name, const std::string& what, fs::path* out) {
+        if (name.size() > 1 && (name.front() == '"' || name.front() == '\'') && name.back() == name.front())
+            name = name.substr(1, name.size() - 2);
+        if (name.empty()) {
+            command_error(line, "Which " + what + "? Type part of its name after the command");
+            return false;
+        }
+        const auto found = find_installed(name);
+        if (found.empty()) {
+            std::string where;
+            for (const auto& f : plugin_folders()) where += (where.empty() ? "" : ", ") + utf8(f);
+            command_error(line, "No installed " + what + " matches \"" + name + "\" (looked in " + where + ")");
+            return false;
+        }
+        if (found.size() > 1) {
+            json matches = json::array();
+            for (const auto& f : found) matches.push_back(utf8(f));
+            command_error(line, "Several " + what + "s match \"" + name + "\"; use a longer name or its path", matches);
+            return false;
+        }
+        *out = found[0];
+        return true;
+    };
+    Panel panel;
+    // What to play the next time: only once somebody has chosen it.
+    bool beat_chosen = !o.pattern.empty() || !o.midi_file.empty();
+    const auto note_beat = [&] {
+        // "none" is for now: starting in silence the next time would only puzzle.
+        if (!beat_chosen || !session || pattern_name == "none") return;
+        json beat = {{"pattern", pattern_name}, {"tempo", groove.fixed_tempo()}, {"vary", groove.varied()},
+                     {"transpose", transpose}};
+        if (!song_file.empty()) beat["midi"] = utf8(fs::absolute(song_file));
+        session->set_beat(beat);
+    };
+    const auto play_change = [&](const GrooveChange& c, const std::string& text) {
+        Pattern next;
+        if (c.has_pattern) {
+            pattern_name = c.pattern.name;
+            base = c.pattern;
+            next = library_pitched(id_of(song_file, pattern_name)) ? transposed(base, transpose) : base;
+        }
+        if (c.has_pattern || c.tempo > 0)
+            session->host().change_at_next_bar(c.has_pattern ? &next : nullptr, c.tempo);
+        if (c.has_pattern) session->host().set_paused(false);   // asking for a beat is asking to hear it
+        beat_chosen = beat_chosen || c.has_pattern || c.tempo > 0;
+        note_beat();
+        say(o, {{"event", "groove"}, {"pattern", c.has_pattern ? json(c.pattern.name) : json()},
+                {"tempo", c.tempo > 0 ? json(c.tempo) : json()}, {"text", text}}, text);
     };
     // One command: chain, add [POS] NAME, remove N, bypass N, move N M, open N, w, help, quit.
     auto run_command = [&](const std::string& line) {
@@ -481,6 +701,17 @@ int cmd_play(const Options& o) {
         }
         if (cmd == "help" || cmd == "?") {
             const std::vector<std::string> help = {
+                "pause             the beat stops at once; pause again (or play) carries on from there",
+                "] or [            the next or previous drum groove, from the next bar",
+                "groove NAME       that groove (or its number); grooves lists them",
+                "tempo BPM         that tempo for every groove; tempo auto: each brings its own",
+                "midi              the MIDI devices; midi N hears only that one, midi all, midi off",
+                "load NAME         a MIDI file in the library (Bass/Walking, or any file's path); files lists them",
+                "transpose N       what is not drums, N semitones up (or down, -N); transpose 0 to undo",
+                "library           the folder of MIDI files, in Finder",
+                "channel N         only that channel of the MIDI file; channel all",
+                "instrument NAME   an installed instrument played into your effect; instrument off",
+                "vary              each repeat a little different, on or off",
                 "chain             the effects, in order",
                 "add NAME          an installed effect (part of its name, or its full path) at the end",
                 "add POS NAME      the same, as effect POS",
@@ -489,6 +720,9 @@ int cmd_play(const Options& o) {
                 "move N M          effect N to place M",
                 "open N            effect N's window",
                 "w                 every window that is closed",
+                "controls          the window with the controls, if you closed it",
+                "save [MINUTES]    the last minutes of what you heard (5 unless you say fewer) as a WAV file",
+                "recordings        the folder they are in",
                 "quit (or q)       stop playing",
             };
             std::string text = "Commands (type one and Enter):";
@@ -496,8 +730,155 @@ int cmd_play(const Options& o) {
             say(o, {{"event", "help"}, {"commands", help}}, text);
             return;
         }
+        if (cmd == "controls") {
+            if (!o.panel) return command_error(line, "The controls are off (--no-panel)");
+            if (!o.as_json) panel.open(!o.browser);
+            return;
+        }
         if (!session) return command_error(line, "nothing is playing yet");
+        if (cmd == "pause" || cmd == "play") {
+            const bool paused = cmd == "pause" && !session->host().paused();
+            session->host().set_paused(paused);
+            return say(o, {{"event", paused ? "paused" : "resumed"}}, paused ? "Paused." : "Playing.");
+        }
+        if (cmd == "recordings") {
+            std::error_code ec;
+            fs::create_directories(recordings_folder(), ec);
+            say(o, {{"event", "recordings"}, {"folder", utf8(recordings_folder())}}, "Recordings are in " + utf8(recordings_folder()));
+            if (o.windows && !o.as_json) open_outside(utf8(recordings_folder()));
+            return;
+        }
+        if (cmd == "save") {
+            const double minutes = args.empty() ? LiveHost::kKeptSeconds / 60.0 : std::strtod(args[0].c_str(), nullptr);
+            if (!(minutes > 0)) return command_error(line, "Type save, or save and a number of minutes (at most 5)");
+            fs::path file;
+            std::string why;
+            const double seconds = keep_audio(minutes * 60, time_stamp(), &file, &why);
+            if (seconds <= 0) return command_error(line, why);
+            char length[32];
+            std::snprintf(length, sizeof length, "%d:%02d", int(seconds) / 60, int(seconds) % 60);
+            return say(o, {{"event", "saved"}, {"file", utf8(file)}, {"seconds", seconds}},
+                       "Saved the last " + std::string(length) + " as " + utf8(file));
+        }
+        if (cmd == "midi") {
+            if (args.size() == 1 && args[0] == "off") midi.none();
+            else if (args.size() == 1 && args[0] == "all") midi.all();
+            else if (args.size() == 1 && !midi.only(int(number(args[0])) - 1))
+                return command_error(line, "No MIDI device " + args[0] + "; type midi for the list");
+            json list = json::array();
+            std::string text;
+            for (const auto& d : midi.devices()) {
+                list.push_back({{"name", d.name}, {"on", d.on}});
+                text += (text.empty() ? "" : "\n") + std::string("  ") + std::to_string(list.size()) + "  " + d.name +
+                        (d.on ? "  (on)" : "  (off)");
+            }
+            say(o, {{"event", "midi"}, {"devices", list}}, text.empty() ? "No MIDI devices found." : "MIDI devices:\n" + text);
+            return;
+        }
+        if (const GrooveChange c = groove.handle(line); c.handled) {
+            if (c.has_pattern) {
+                song = {};
+                song_file.clear();
+            }
+            play_change(c, c.text);
+            return;
+        }
         std::string error;
+        // What follows the command, spaces and all.
+        std::string tail = line.substr(std::min(line.size(), line.find_first_not_of(" \t") + cmd.size()));
+        tail.erase(0, std::min(tail.size(), tail.find_first_not_of(" \t")));
+        while (!tail.empty() && (tail.back() == ' ' || tail.back() == '\t')) tail.pop_back();
+        if (cmd == "files") {
+            look();
+            json list = json::array();
+            std::string text = "In " + utf8(library_folder()) + ":";
+            for (const auto& g : lib) {
+                std::string names;
+                for (const auto& i : g.items)
+                    if (!i.builtin) {
+                        list.push_back(i.id);
+                        names += (names.empty() ? "" : ", ") + i.name;
+                    }
+                text += "\n  " + g.name + ": " + (names.empty() ? "(none)" : names);
+            }
+            say(o, {{"event", "files"}, {"files", list}}, text);
+            return;
+        }
+        if (cmd == "library") {
+            std::error_code ec;
+            fs::create_directories(library_folder(), ec);
+            say(o, {{"event", "library"}, {"folder", utf8(library_folder())}}, "The MIDI files are in " + utf8(library_folder()));
+            if (o.windows && !o.as_json) open_outside(utf8(library_folder()));
+            return;
+        }
+        if (cmd == "transpose") {
+            char* end = nullptr;
+            const long n = std::strtol(tail.c_str(), &end, 10);
+            if (tail.empty() || (end && *end) || n < -24 || n > 24)
+                return command_error(line, "transpose takes a number of semitones from -24 to 24");
+            transpose = int(n);
+            const std::string id = id_of(song_file, pattern_name);
+            if (!library_pitched(id)) {
+                note_beat();
+                return say(o, {{"event", "transpose"}, {"transpose", transpose}},
+                           "Transpose " + std::to_string(transpose) + ", for what is not drums.");
+            }
+            const Pattern next = transposed(base, transpose);
+            session->host().change_at_next_bar(&next, 0);
+            note_beat();
+            return say(o, {{"event", "transpose"}, {"transpose", transpose}},
+                       "Next bar: " + id + (transpose ? ", " + std::string(transpose > 0 ? "up " : "down ") +
+                                                    std::to_string(std::abs(transpose)) + " semitone" +
+                                                    (std::abs(transpose) == 1 ? "" : "s")
+                                              : std::string(", as written")) + ".");
+        }
+        if (cmd == "load") {
+            if (tail.size() > 1 && (tail.front() == '"' || tail.front() == '\'') && tail.back() == tail.front())
+                tail = tail.substr(1, tail.size() - 2);
+            if (tail.empty()) return command_error(line, "Load what? Type a MIDI file's path, or the name of one kept");
+            look();
+            fs::path file = library_file(tail);
+            std::error_code ec;
+            if (file.empty() && fs::is_regular_file(from_utf8(tail), ec)) file = from_utf8(tail);
+            if (file.empty()) return command_error(line, "No MIDI file " + tail);
+            MidiSong next;
+            if (!read_midi(file, &next, &error)) return command_error(line, "Cannot play " + utf8(file.filename()) + ": " + error);
+            song = std::move(next);
+            song_file = file;
+            song_channel = 0;
+            std::string text = "Next bar: " + song.name + ", " + std::to_string(song.notes.size()) + " notes";
+            if (song.channels.size() > 1) text += " on " + std::to_string(song.channels.size()) + " channels";
+            if (song.tempo_changes) text += "; it changes tempo, which is not followed";
+            return play_change(groove.other(song.pattern(), song.tempo), text + ".");
+        }
+        if (cmd == "channel") {
+            if (song.notes.empty()) return command_error(line, "No MIDI file is playing");
+            const int c = tail == "all" ? 0 : static_cast<int>(number(tail));
+            if (tail != "all" && std::find(song.channels.begin(), song.channels.end(), c) == song.channels.end())
+                return command_error(line, "The file has no notes on channel " + tail);
+            song_channel = c;
+            return play_change(groove.other(song.pattern(c), song.tempo),
+                               "Next bar: " + song.name + (c ? ", channel " + std::to_string(c) : ", every channel") + ".");
+        }
+        if (cmd == "instrument") {
+            if (tail == "off") {
+                if (!session->remove_instrument(&error)) return command_error(line, error);
+            } else if (tail == "open") {
+                if (!o.windows) return command_error(line, "the windows are off (--no-window)");
+                if (!session->open_instrument(&error)) return command_error(line, error);
+            } else {
+                fs::path found;
+                if (!installed(line, tail, "instrument", &found)) return;
+                if (!session->set_instrument(found, &error))
+                    return command_error(line, "Could not use " + utf8(found.filename()) + ": " + error);
+                if (pattern_name == "none" && !lo.pattern_set) {
+                    Pattern chord;   // something to hear it by
+                    make_pattern("chord", &chord);
+                    play_change(groove.other(chord, 0), "");
+                }
+            }
+            return tell(session->take_notices());
+        }
         if (cmd[0] == 'w' && args.empty()) {
             if (!o.windows) return command_error(line, "the windows are off (--no-window)");
             session->open_windows();
@@ -528,23 +909,10 @@ int cmd_play(const Options& o) {
             }
             const auto first = rest.find_first_not_of(" \t"), last = rest.find_last_not_of(" \t");
             std::string name = first == std::string::npos ? std::string() : rest.substr(first, last - first + 1);
-            if (name.size() > 1 && (name.front() == '"' || name.front() == '\'') && name.back() == name.front())
-                name = name.substr(1, name.size() - 2);
-            if (name.empty()) return command_error(line, "add what? Type add and part of an effect's name");
-            const auto found = find_installed(name);
-            if (found.empty()) {
-                std::string where;
-                for (const auto& f : plugin_folders()) where += (where.empty() ? "" : ", ") + utf8(f);
-                return command_error(line, "No installed effect matches \"" + name + "\" (looked in " + where + ")");
-            }
-            if (found.size() > 1) {
-                json matches = json::array();
-                for (const auto& f : found) matches.push_back(utf8(f));
-                return command_error(
-                    line, "Several effects match \"" + name + "\"; add one by a longer name or its path", matches);
-            }
-            if (!session->add_effect(found[0], at, &error))
-                return command_error(line, "Could not add " + utf8(found[0].filename()) + ": " + error);
+            fs::path found;
+            if (!installed(line, name, "effect", &found)) return;
+            if (!session->add_effect(found, at, &error))
+                return command_error(line, "Could not add " + utf8(found.filename()) + ": " + error);
         } else if (cmd == "remove" || cmd == "bypass" || cmd == "open") {
             const std::size_t n = args.size() == 1 ? number(args[0]) : 0;
             if (!n) return command_error(line, "Which effect? Type " + cmd + " and its number (chain lists them)");
@@ -577,12 +945,95 @@ int cmd_play(const Options& o) {
             return false;
         }
         const bool instrument = rep.info.value("instrument", false);
+        hands.set(&session->host());
+        playing_info = rep.info;
+        pattern_name = session->options().pattern.name;
+        if (!lo.pattern_set) base = session->options().pattern;   // chosen by what the plugin is
+        if (const int g = lo.pattern_set || o.tempo_set ? -1 : find_groove(pattern_name);
+            g >= 0 && grooves()[size_t(g)].name == pattern_name)
+            session->host().change_at_next_bar(nullptr, grooves()[size_t(g)].tempo);   // a groove brings its tempo
+        note_beat();
         say(o, {{"event", "playing"}, {"build", utf8(f.bundle)}, {"info", rep.info}, {"seconds", rep.seconds}},
             "Playing " + f.label + ": " + describe(rep) + (instrument ? ", pattern " : ", input ") +
                 (instrument ? session->options().pattern.name : source_name(session->options().source)) + ".");
         tell(notices);
         return true;
     };
+
+    const auto publish = [&] {
+        json st = {{"message", g_said}, {"pattern", pattern_name}, {"vary", groove.varied()}, {"reloads", 0}};
+        json grooves_list = json::array(), devices = json::array(), notes = json::array();
+        for (const auto& g : grooves()) grooves_list.push_back({{"name", g.name}, {"feel", g.feel}, {"tempo", g.tempo}});
+        for (const auto& d : midi.devices()) devices.push_back({{"name", d.name}, {"on", d.on}});
+        if (session) {
+            const bool instrument = playing_info.value("instrument", false);
+            for (const auto& n : session->host().played())
+                notes.push_back({n.number, n.key, std::round(double(n.velocity) * 100) / 100, n.live});
+            st["plugin"] = playing_info;
+            const json chain = session->chain_json();
+            st["instrument"] = chain["instrument"];
+            st["source"] = !instrument && !session->instrument() ? std::string(source_name(session->options().source))
+                           : pattern_name == "none" ? std::string("MIDI only") : pattern_name;
+            st["effects"] = chain["effects"];
+            st["paused"] = session->host().paused();
+            st["beats"] = session->host().beats();
+            st["tempo"] = session->host().tempo();
+            st["device"] = o.null_device ? std::string("No sound card") : session->host().device_name();
+            st["reloads"] = reloads;
+            st["late"] = late_seen;
+        }
+        if (std::chrono::steady_clock::now() - last_look > std::chrono::seconds(2)) look();   // changed in Finder
+        const std::string playing = id_of(song_file, pattern_name);
+        st["library"] = lib_json;
+        st["playing"] = playing;
+        st["transpose"] = transpose;
+        st["transposes"] = library_pitched(playing);
+        st["auto_tempo"] = groove.fixed_tempo() <= 0;
+        st["beats_per_bar"] = base.beats_per_bar > 0 ? base.beats_per_bar : 4.0;
+        st["level"] = level;
+        st["load"] = plugin_load;
+        st["song"] = {{"name", song.name}, {"channels", song.channels}, {"channel", song_channel}};
+        st["grooves"] = grooves_list;
+        st["midi"] = devices;
+        st["notes"] = notes;
+        panel.publish(st.dump(-1, ' ', false, json::error_handler_t::replace));
+    };
+    if (o.panel) {
+        const bool up = panel.start(
+            o.panel_port,
+            [](std::string line) {
+                const std::lock_guard<std::mutex> lock(lines_mutex);
+                lines.push_back(std::move(line));
+            },
+            [&hands](int key, float velocity) {
+                hands.note(true, key, velocity);
+                std::this_thread::sleep_for(std::chrono::milliseconds(120));
+                hands.note(false, key, 0);
+            },
+            [] {
+                json list = json::array();
+                for (const auto& p : list_installed())
+                    list.push_back({{"name", utf8(p.stem())}, {"path", utf8(p)},
+                                    {"format", p.extension() == ".clap" ? "CLAP" : "VST3"}});
+                return list.dump(-1, ' ', false, json::error_handler_t::replace);
+            },
+            [](std::string name, std::string group, std::string bytes) {
+                std::string error;
+                const fs::path file = keep_midi(name, bytes, library_drop_folder(group), &error);
+                if (file.empty()) return error;
+                const std::lock_guard<std::mutex> lock(lines_mutex);
+                lines.push_back("load " + library_id(file));
+                return std::string();
+            });
+        if (up) {
+            publish();
+            const bool window = o.windows && !o.as_json && panel.open(!o.browser);
+            say(o, {{"event", "panel"}, {"url", panel.url()}},
+                window ? "The controls are in their own window." : "The controls are at " + panel.url());
+        } else {
+            say(o, {{"event", "panel_failed"}}, "The controls could not start; type help for the commands.");
+        }
+    }
 
     if (first) {
         if (!begin(*first) && followed.size() == 1 && o.seconds > 0) return 1;
@@ -591,18 +1042,32 @@ int cmd_play(const Options& o) {
     }
     if (session && !o.as_json)
         std::cout << "  on " << (o.null_device ? std::string("no device") : session->host().device_name()) << " at "
-                  << session->host().sample_rate() << " Hz, " << lo.block << "-frame blocks, " << o.tempo
-                  << " BPM. Rebuild to reload" << (o.seconds > 0 ? "" : "; Ctrl-C to stop") << "." << std::endl;
+                  << session->host().sample_rate() << " Hz, " << lo.block << "-frame blocks, " << lo.tempo
+                  << " BPM. Rebuild to reload" << (o.seconds > 0 ? "" : "; Ctrl-C to stop") << ". Type help for the commands." << std::endl;
 
     const auto start = std::chrono::steady_clock::now();
     double peak = 0, worst = 0, overall_peak = 0, overall_worst = 0, last_line = 0;
     bool hung = false;
-    int reloads = 0, failed_reloads = 0;
+    int failed_reloads = 0;
     auto last_answer = std::chrono::steady_clock::now();
     std::uint64_t last_current = 0;
     LiveStats s;
+    std::uint64_t late_logged = 0;
+    double late_at = -1;
     while (!g_interrupted && !quit) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(o.interval_ms < 250 ? o.interval_ms : 250));
+        if (o.panel) {
+            // The page wants fresher news than the rest of this loop needs.
+            const auto wake = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+            for (auto at = wake - std::chrono::milliseconds(200); at <= wake; at += std::chrono::milliseconds(50)) {
+                std::this_thread::sleep_until(at);
+                publish();
+                const std::lock_guard<std::mutex> lock(lines_mutex);
+                if (!lines.empty()) break;
+            }
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(o.interval_ms < 250 ? o.interval_ms : 250));
+        }
+        midi.tick();
         const auto now = std::chrono::steady_clock::now();
         const double t = std::chrono::duration<double>(now - start).count();
 
@@ -619,6 +1084,7 @@ int cmd_play(const Options& o) {
             const auto notices = session->take_notices();
             if (rep.ok) {
                 ++reloads;
+                playing_info = rep.info;
                 hung = false;
                 last_answer = now;
                 say(o, {{"event", "reloaded"}, {"build", utf8(f.bundle)}, {"info", rep.info}, {"state", rep.state},
@@ -654,6 +1120,19 @@ int cmd_play(const Options& o) {
         overall_peak = std::max(overall_peak, now_stats.peak);
         overall_worst = std::max(overall_worst, now_stats.worst_load);
         s = now_stats;
+        level = now_stats.peak;
+        plugin_load = now_stats.worst_load;
+        g_beat = session->host().beats();
+        if (s.late > late_logged && t - late_at >= 1.0) {
+            char text[96];
+            std::snprintf(text, sizeof text, "%llu late blocks (%llu in all); the slowest took %.0f%% of its time",
+                          static_cast<unsigned long long>(s.late - late_logged), static_cast<unsigned long long>(s.late),
+                          now_stats.worst_load * 100.0);
+            g_log.line(text, g_beat);
+            late_logged = s.late;
+            late_at = t;
+        }
+        late_seen = s.late;
 
         // A live helper that has answered nothing in time for 3 s is stuck, or its plugin is far too slow.
         const bool crashed = session->current() && session->current()->crashed;
@@ -692,12 +1171,29 @@ int cmd_play(const Options& o) {
         for (const auto& e : session->effects())
             effects.push_back(
                 {{"name", e.name}, {"loaded", e.run != nullptr}, {"bypassed", e.bypassed || e.failed}});
+    const std::uint64_t changes = session ? session->host().changes() : 0;
+    hands.set(nullptr);
     if (session) {
         session->stop();
         tell(session->take_notices());
+        // What was played last, kept without being asked: one file, replaced each time.
+        fs::path file;
+        std::string why;
+        if (s.blocks * std::uint64_t(lo.block) > 10u * std::uint64_t(session->host().sample_rate())) {
+            if (keep_audio(LiveHost::kKeptSeconds, "last session", &file, &why) > 0)
+                say(o, {{"event", "kept"}, {"file", utf8(file)}}, "The end of this session is kept as " + utf8(file));
+            else say(o, {{"event", "not_kept"}, {"error", why}}, "");
+        }
+    }
+    {
+        char text[128];
+        std::snprintf(text, sizeof text, "Ended: %llu blocks, %llu late, %d reloads, peak %.1f dB",
+                      static_cast<unsigned long long>(s.blocks), static_cast<unsigned long long>(s.late), reloads, db(overall_peak));
+        g_log.line(text);
+        if (!o.as_json && session) std::cout << "The log is " << utf8(g_log.file()) << std::endl;
     }
     if (o.as_json)
-        std::cout << json{{"event", "summary"}, {"blocks", s.blocks}, {"late", s.late}, {"swaps", s.swaps},
+        std::cout << json{{"event", "summary"}, {"blocks", s.blocks}, {"late", s.late}, {"swaps", s.swaps}, {"pattern_changes", changes},
                           {"reloads", reloads}, {"failed_reloads", failed_reloads}, {"crashed", crashed},
                           {"hung", hung}, {"peak", overall_peak}, {"slowest", overall_worst}, {"effects", effects}}
                          .dump()
@@ -713,6 +1209,10 @@ int main(int argc, char** argv) {
     if (!parse(argc, argv, &o)) {
         usage();
         return 64;
+    }
+    if (o.command == "grooves") {
+        std::cout << GrooveControl::list() << std::endl;
+        return 0;
     }
     if (o.command == "play") return cmd_play(o);
     return o.command == "targets" ? cmd_targets(o) : cmd_watch(o);

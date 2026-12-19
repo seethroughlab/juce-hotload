@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -57,8 +58,10 @@ struct Notice {
 struct SessionOptions {
     bool windows = true;              // open the plugins' windows
     std::vector<fs::path> effects;    // played after the plugin, in order
+    fs::path instrument;              // played into the plugin (an effect); empty: the remembered one, if any
     bool restore_chain = false;       // with no effects given: start with the remembered chain
     fs::path memory;                  // the file of remembered things (memory.h); empty: remember nothing
+    bool fresh = false;               // leave what is remembered of the plugin, the chain and the instrument aside
     std::string played;               // what `play` was given, recorded in that file
 };
 
@@ -106,10 +109,18 @@ public:
     bool toggle_bypass(std::size_t index, std::string* error);
     bool move_effect(std::size_t from, std::size_t to, std::string* error);
     bool open_effect(std::size_t index, std::string* error);
-    // The chain as it is now: {"event":"chain","effects":[{index, name, path, format, bypassed, failed,
+    // The instrument whose sound goes into the plugin, when the plugin is an effect: put there (in place of the one
+    // there now), or taken out.
+    bool set_instrument(const fs::path& bundle, std::string* error);
+    bool remove_instrument(std::string* error);
+    const Effect* instrument() const { return instrument_.get(); }
+    bool open_instrument(std::string* error);
+    // The chain as it is now: {"event":"chain","instrument":null or like an effect,"effects":[{index, name, path, format, bypassed, failed,
     // window_open, load}]}.
     nlohmann::json chain_json() const;
 
+    // What is being played, to be remembered with the rest.
+    void set_beat(nlohmann::json beat) { memory_["beat"] = std::move(beat); }
     std::vector<Notice> take_notices();
     const LiveOptions& options() const { return options_; }
     LiveHost& host() { return host_; }
@@ -124,9 +135,16 @@ private:
     // Loads one effect (its remembered state given), attached and ready for a slot. `state` says what became of
     // the remembered state; `remembered` is the entry it was matched with, or null.
     bool load_effect(const fs::path& path, Effect* e, std::string* state, nlohmann::json* remembered,
-                     std::string* error);
+                     std::string* error, bool instrument = false);
+    void load_instrument();
+    int free_slot() const;
+    // Its settings and its window's place, as they are now, kept in it.
+    void save_effect(Effect& e);
+    void stash(const Effect& e);
+    // The instrument and the effects, in the order the sound goes, each with its index; kInstrument for the first.
+    std::vector<std::pair<Effect*, std::size_t>> all();
     // Hands the chain as it is in effects_ to the audio thread, with the slots newly filled and those let go of.
-    bool publish(const LiveTarget (&added)[kMaxEffects], std::uint32_t freed, std::string* error);
+    bool publish(const LiveTarget (&added)[kSlots], std::uint32_t freed, std::string* error);
     // Stops the removed effects the audio thread has let go of.
     void reap();
     void finish(Running& r);
@@ -150,10 +168,12 @@ private:
     std::chrono::steady_clock::time_point last_save_{};
     std::chrono::steady_clock::time_point last_remember_{};
 
+    static constexpr std::size_t kInstrument = static_cast<std::size_t>(-1);   // told as index 0
     std::vector<Effect> effects_;
+    std::unique_ptr<Effect> instrument_;
     nlohmann::json memory_;          // as read at the start
     nlohmann::json stash_;           // remembered effects not in the chain now (to match one loaded later)
-    bool slot_used_[kMaxEffects] = {};
+    bool slot_used_[kSlots] = {};
     struct Removed {
         int slot;
         std::unique_ptr<Running> run;

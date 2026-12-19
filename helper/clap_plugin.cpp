@@ -141,6 +141,8 @@ public:
         info_.version = chosen->version ? chosen->version : "";
         for (const char* const* f = chosen->features; f && *f; ++f)
             if (std::strcmp(*f, CLAP_PLUGIN_FEATURE_INSTRUMENT) == 0) info_.instrument = true;
+            else if (std::strcmp(*f, CLAP_PLUGIN_FEATURE_DRUM_MACHINE) == 0 || std::strcmp(*f, CLAP_PLUGIN_FEATURE_DRUM) == 0)
+                info_.drums = true;
 
         plugin_ = factory->create_plugin(factory, &host_, chosen->id);
         if (!plugin_) return fail("cannot create the plugin");

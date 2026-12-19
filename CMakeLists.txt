@@ -39,6 +39,13 @@ FetchContent_Declare(miniaudio
     SOURCE_SUBDIR _no_miniaudio_cmake)
 FetchContent_MakeAvailable(miniaudio)
 
+# cpp-httplib (MIT): the local page that shows the chain.
+FetchContent_Declare(httplib
+    URL https://github.com/yhirose/cpp-httplib/archive/refs/tags/v0.68.0.tar.gz
+    SOURCE_SUBDIR _no_httplib_cmake)
+FetchContent_MakeAvailable(httplib)
+find_package(Threads REQUIRED)
+
 # The shared-memory audio path, used by both the app and the helper.
 add_library(hotload_ipc STATIC src/ipc.cpp)
 target_include_directories(hotload_ipc PUBLIC src)
@@ -84,7 +91,7 @@ else()
     target_compile_options(juce-hotload-helper PRIVATE -Wall -Wextra)
 endif()
 
-add_library(hotload_live STATIC src/live.cpp src/pattern.cpp src/helper_process.cpp src/session.cpp src/miniaudio_impl.c)
+add_library(hotload_live STATIC src/live.cpp src/pattern.cpp src/grooves.cpp src/groove_control.cpp src/midi_file.cpp src/library.cpp src/keep.cpp src/helper_process.cpp src/session.cpp src/miniaudio_impl.c)
 target_include_directories(hotload_live PUBLIC src PRIVATE ${miniaudio_SOURCE_DIR})
 target_link_libraries(hotload_live PUBLIC hotload_core hotload_ipc nlohmann_json::nlohmann_json)
 if(APPLE)
@@ -98,9 +105,48 @@ else()
     target_compile_options(hotload_live PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
 endif()
 
+add_library(hotload_panel STATIC src/panel.cpp src/panel_page.cpp src/midi_in.cpp)
+target_include_directories(hotload_panel PUBLIC src)
+target_include_directories(hotload_panel SYSTEM PRIVATE ${httplib_SOURCE_DIR})
+target_compile_features(hotload_panel PUBLIC cxx_std_20)
+target_link_libraries(hotload_panel PRIVATE Threads::Threads hotload_core)
+if(APPLE)
+    target_link_libraries(hotload_panel PRIVATE "-framework CoreMIDI" "-framework CoreFoundation")
+elseif(WIN32)
+    target_compile_options(hotload_panel PRIVATE /utf-8)
+    target_link_libraries(hotload_panel PRIVATE winmm shell32 ws2_32)
+endif()
+
 add_executable(juce-hotload src/main.cpp)
+target_link_libraries(juce-hotload PRIVATE hotload_panel)
 target_link_libraries(juce-hotload PRIVATE hotload_live)
 add_dependencies(juce-hotload juce-hotload-helper)
+if(APPLE)
+    # The controls in a window of their own, beside the app. (Elsewhere they open in the browser.)
+    add_executable(juce-hotload-window window/main.mm)
+    set_target_properties(juce-hotload-window PROPERTIES LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/window/Info.plist)
+    target_compile_options(juce-hotload-window PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(juce-hotload-window PRIVATE "-framework Cocoa" "-framework WebKit"
+        "-Wl,-sectcreate,__TEXT,__info_plist,${CMAKE_CURRENT_SOURCE_DIR}/window/Info.plist")
+    add_dependencies(juce-hotload juce-hotload-window)
+
+    # juce-hotload.app: the same window as an app of its own, with the engine and the helper inside.
+    set(JUCE_HOTLOAD_SIGN_IDENTITY "-" CACHE STRING "Who signs juce-hotload.app (- : ad hoc, for this Mac only)")
+    add_executable(juce-hotload-app MACOSX_BUNDLE window/main.mm window/icon.icns)
+    set_source_files_properties(window/icon.icns PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+    set_target_properties(juce-hotload-app PROPERTIES OUTPUT_NAME juce-hotload
+        MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/window/App.plist.in)
+    target_compile_options(juce-hotload-app PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(juce-hotload-app PRIVATE "-framework Cocoa" "-framework WebKit")
+    set(app $<TARGET_BUNDLE_DIR:juce-hotload-app>)
+    add_custom_target(juce-hotload-bundle ALL
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${app}/Contents/Helpers
+        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:juce-hotload> $<TARGET_FILE:juce-hotload-helper> ${app}/Contents/Helpers
+        COMMAND codesign --force -s ${JUCE_HOTLOAD_SIGN_IDENTITY} ${app}/Contents/Helpers/juce-hotload-helper
+        COMMAND codesign --force -s ${JUCE_HOTLOAD_SIGN_IDENTITY} ${app}/Contents/Helpers/juce-hotload
+        COMMAND codesign --force -s ${JUCE_HOTLOAD_SIGN_IDENTITY} ${app}
+        DEPENDS juce-hotload juce-hotload-helper juce-hotload-app VERBATIM)
+endif()
 
 include(CTest)
 if(BUILD_TESTING)

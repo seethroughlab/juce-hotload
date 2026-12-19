@@ -10,6 +10,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 
 APP, SYNTH, SYNTH2 = sys.argv[1], sys.argv[2], sys.argv[3]
 failures = 0
@@ -136,6 +138,135 @@ kinds = [x.get("event") for x in ev]
 reloads = [x for x in ev if x.get("event") == "reloaded"]
 check("a crash, then the next build plays", "crashed" in kinds and len(reloads) >= 1, str(kinds))
 shutil.rmtree(work, ignore_errors=True)
+
+# Typed while it plays: the groove changes at a bar line, without a late block or an answer missed.
+p = subprocess.Popen([APP, "play", SYNTH, "--null-device", "--json", "--seconds", "9", "--pattern", "dense"],
+                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+head = ""
+while '"event":"playing"' not in head:   # the first run of a new build can be slow to start
+    got = p.stdout.readline()
+    if not got:
+        break
+    head += got
+for wait, line in ((1.5, "]"), (2.5, "groove waltz"), (2.0, "tempo 180"), (0.2, "nonsense")):
+    time.sleep(wait)
+    p.stdin.write(line + "\n")
+    p.stdin.flush()
+out, _ = p.communicate(timeout=30)
+ev = events(head + out)
+asked = [x for x in ev if x.get("event") == "groove"]
+r = next((x for x in ev if x.get("event") == "summary"), {})
+check("typed commands are understood", [x.get("pattern") for x in asked] == ["sparse", "waltz", None]
+      and asked[2].get("tempo") == 180, str(asked))
+check("an unknown one is said", any(x.get("event") == "command_error" for x in ev))
+check("every change happened", r.get("pattern_changes") == 3, str(r))
+check("and the audio ran on", p.returncode == 0 and r.get("late", 999) <= r.get("blocks", 0) // 20, str(r))
+
+# Pause: silence and a beat that stands still, then on from the same place; a beat asked for meanwhile plays at once.
+p = subprocess.Popen([APP, "play", SYNTH, "--null-device", "--json", "--no-window", "--seconds", "14", "--pattern", "dense"],
+                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+at = None
+head = ""
+while '"event":"playing"' not in head:
+    got = p.stdout.readline()
+    if not got:
+        break
+    head += got
+    for x in events(got):
+        at = x.get("url", at)
+
+
+def look():
+    with urllib.request.urlopen(at + "state", timeout=5) as r:
+        return json.loads(r.read())
+
+
+def say(line, wait):
+    p.stdin.write(line + "\n")
+    p.stdin.flush()
+    time.sleep(wait)
+
+
+time.sleep(1.5)
+running = look()
+say("pause", 0.8)
+a = look()
+time.sleep(2.2)
+b = look()
+say("play", 0.7)
+c = look()
+say("pause", 0.5)
+say("groove waltz", 0.8)
+d = look()
+out, _ = p.communicate(timeout=30)
+ev = events(head + out)
+quiet = [x.get("peak", 1) for x in ev if x.get("event") == "stats"]
+check("it runs, then pause stands still", not running["paused"] and a["paused"] and a["beats"] == b["beats"] > running["beats"],
+      f"{running['beats']} {a['beats']} {b['beats']}")
+check("and is silent", min(quiet) < 1e-4 and max(quiet) > 0.1, str(quiet))
+check("play carries on from there", not c["paused"] and 0 < c["beats"] - b["beats"] < 3, f"{b['beats']} {c['beats']}")
+check("a beat asked for while paused plays", not d["paused"] and d["pattern"] == "waltz" and d["tempo"] == 100, str(d["tempo"]))
+
+# The page: its state, notes played from it, the same commands, and nobody else's requests.
+p = subprocess.Popen([APP, "play", SYNTH, "--null-device", "--json", "--no-window", "--seconds", "8", "--pattern", "none"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+url = None
+for line in p.stdout:
+    ev = events(line)
+    if ev and ev[0].get("event") == "panel":
+        url = ev[0]["url"]
+    if ev and ev[0].get("event") == "playing":
+        break
+
+
+def ask(path, body=None, headers=None):
+    req = urllib.request.Request(url + path, data=body.encode("latin1") if body is not None else None, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, ""
+
+
+check("the page is served", url and "<canvas" in ask("")[1], str(url))
+mine = {"X-Hotload": "1"}
+check("a command without its header is refused", ask("command", "quit")[0] == 403)
+check("another host name is refused", ask("state", headers={"Host": "example.com"})[0] == 403)
+check("a note can be played", ask("note", "64", mine)[0] == 200)
+time.sleep(0.5)
+state = json.loads(ask("state")[1])
+check("and is shown as played by hand", [n[1:] for n in state["notes"]] == [[64, 0.9, True]], str(state["notes"]))
+check("the plugin and the pattern are shown", state["plugin"]["instrument"] and state["pattern"] == "none", str(state)[:300])
+ask("command", "groove waltz", mine)
+time.sleep(1)
+check("a command from the page works", json.loads(ask("state")[1])["pattern"] == "waltz")
+track = b"\x00\x90\x48\x7f\x60\x80\x48\x00\x00\xff\x2f\x00"
+song = b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x00\x60MTrk" + len(track).to_bytes(4, "big") + track
+check("something that is no MIDI file is refused", ask("midi?name=x.mid", "hello", mine)[0] == 422)
+check("a MIDI file can be sent", ask("midi?name=..%2F..%2FOne%20note.mid", song.decode("latin1"), mine)[0] == 200)
+time.sleep(1)
+state = json.loads(ask("state")[1])
+groups = {g["name"]: [i["id"] for i in g["items"]] for g in state["library"]}
+check("it is kept under its own name, and plays", "One note" in groups.get("Unsorted", []) and state["playing"] == "One note"
+      and any(n[1] == 72 for n in state["notes"]), str(groups.get("Unsorted")) + str(state["playing"]))
+check("the library starts with its folders", list(groups)[:6] == ["Drums", "Bass", "Chords", "Arps", "Leads", "Pads"]
+      and "waltz" in groups["Drums"] and "Bass/Walking" in groups["Bass"], str(list(groups)))
+check("a file sent from a tab goes in its folder", ask("midi?name=Mine.mid&group=Leads", song.decode("latin1"), mine)[0] == 200)
+time.sleep(1)
+state = json.loads(ask("state")[1])
+check("and plays from there", state["playing"] == "Leads/Mine" and state["transposes"], str(state["playing"]))
+ask("command", "transpose 12", mine)
+time.sleep(2)
+state = json.loads(ask("state")[1])
+check("transpose moves it up", state["transpose"] == 12 and any(n[1] == 84 for n in state["notes"]), str(state["notes"][-4:]))
+ask("command", "groove waltz", mine)
+time.sleep(1)
+state = json.loads(ask("state")[1])
+check("but leaves drums alone", not state["transposes"] and state["transpose"] == 12, str(state["transposes"]))
+ask("command", "quit", mine)
+out, _ = p.communicate(timeout=20)
+r = next((x for x in events(out) if x.get("event") == "summary"), {})
+check("the played note was heard", p.returncode == 0 and r.get("peak", 0) > 0.1, str(r))
 
 print("live tests passed" if failures == 0 else f"{failures} live test(s) failed")
 sys.exit(1 if failures else 0)

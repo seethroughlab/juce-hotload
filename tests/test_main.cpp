@@ -6,13 +6,22 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <random>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+#include <set>
 
 #include "copies.h"
 #include "discovery.h"
 #include "ipc.h"
+#include "groove_control.h"
+#include "grooves.h"
+#include "library.h"
+#include "midi_file.h"
 #include "pattern.h"
 #include "watch.h"
 
@@ -346,7 +355,251 @@ void test_shared_audio() {
     CHECK(helper.block()->in[1][7] == 0.5f);
 }
 
+// Every groove is well formed, plays only the eight core drum notes, and varies without doubling a hit.
+void test_grooves() {
+    CHECK(check_grooves().empty());
+    if (!check_grooves().empty()) std::cerr << check_grooves() << "\n";
+    CHECK(grooves().size() >= 20);
+    const std::set<int> core = {36, 38, 39, 42, 45, 46, 49, 51};
+    for (const auto& g : grooves())
+        for (const bool vary : {false, true}) {
+            Pattern p, again;
+            CHECK(make_groove(g.name, vary, &p));
+            CHECK(make_groove(g.name, vary, &again));
+            CHECK(p.notes.size() == again.notes.size() && p.notes.size() > 4);
+            std::set<std::pair<int, long long>> seen;
+            for (const auto& n : p.notes) {
+                CHECK(core.count(n.key) == 1);
+                CHECK(n.beat >= 0 && n.beat < p.loop_beats);
+                CHECK(n.velocity > 0 && n.velocity <= 1);
+                if (!seen.insert({n.key, std::llround(n.beat * 1e6)}).second) {
+                    std::cerr << g.name << (vary ? " varied" : "") << ": key " << n.key << " twice at " << n.beat << "\n";
+                    CHECK(false);
+                }
+            }
+        }
+    CHECK(find_groove("WALTZ") >= 0);
+    CHECK(find_groove("walt") == find_groove("waltz"));
+    CHECK(find_groove("s") == -1);   // more than one
+    CHECK(find_groove("nothing") == -1);
+}
+
+// A change of groove lands on the bar line to the sample, ends held notes, and a change of tempo neither doubles nor
+// drops the beat it lands on.
+void test_change_at_bar() {
+    const double sr = 48000;
+    Sequencer s;
+    s.tempo = 97.3;
+    s.pattern.notes = {{0, 8, 60, 1.0f}, {0, 0.1, 36, 1.0f}, {1, 0.1, 36, 1.0f}, {2, 0.1, 36, 1.0f}, {3, 0.1, 36, 1.0f}};
+    s.pattern.loop_beats = 4;
+    s.pattern.notes[0].length = 3.9;
+    Pattern next;
+    next.beats_per_bar = 3;
+    next.loop_beats = 3;
+    next.notes = {{0, 0.1, 38, 1.0f}, {1, 0.1, 38, 1.0f}, {2, 0.1, 38, 1.0f}};
+    const std::int64_t bar = std::llround(4 * sr * 60 / 97.3);
+    std::vector<std::int64_t> kicks, snares;
+    std::int64_t pos = 0, changed = -1, tempo_at = -1;
+    bool asked = false, tempo_asked = false, sixty_on = false;
+    ScheduledEvent ev[kMaxEvents];
+    while (pos < 20 * 48000) {
+        if (pos > 48000 && changed < 0) asked = true;                       // in the middle of the first bar
+        if (changed >= 0 && pos > changed + 200000 && tempo_at < 0) tempo_asked = true;
+        const int n = 251;
+        int at = -1, m = 0;
+        if (asked && (at = s.next_bar(n, sr)) >= 0) {
+            m = s.advance(n, sr, ev, kMaxEvents, at, &next, 120);
+            changed = pos + at;
+            asked = false;
+        } else if (tempo_asked && (at = s.next_bar(n, sr)) >= 0) {
+            m = s.advance(n, sr, ev, kMaxEvents, at, nullptr, 60);
+            tempo_at = pos + at;
+            tempo_asked = false;
+        } else {
+            m = s.advance(n, sr, ev, kMaxEvents);
+        }
+        int last = 0;
+        for (int i = 0; i < m; ++i) {
+            CHECK(ev[i].frame >= last && ev[i].frame < n);
+            last = ev[i].frame;
+            if (ev[i].key == 60) sixty_on = ev[i].on;
+            if (ev[i].on && ev[i].key == 36) kicks.push_back(pos + ev[i].frame);
+            if (ev[i].on && ev[i].key == 38) snares.push_back(pos + ev[i].frame);
+        }
+        pos += n;
+    }
+    CHECK(changed == bar);
+    CHECK(kicks.size() == 4 && kicks.back() < bar);
+    CHECK(!sixty_on);
+    CHECK(!snares.empty() && snares[0] == changed);
+    CHECK(tempo_at > changed && (tempo_at - changed) % 72000 == 0);   // three beats at 120
+    for (size_t i = 1; i < snares.size(); ++i)
+        CHECK(snares[i] - snares[i - 1] == (snares[i - 1] >= tempo_at ? 48000 : 24000));
+
+    // A held note ends at the change, not later.
+    Sequencer h;
+    h.pattern.loop_beats = 8;
+    h.pattern.notes = {{0, 7, 60, 1.0f}};
+    h.tempo = 120;
+    (void)h.advance(90000, sr, ev, kMaxEvents);
+    CHECK(h.held[60] > 0);
+    Pattern silent;
+    const int at = h.next_bar(12000, sr);
+    CHECK(at == 6000);
+    const int m = h.advance(12000, sr, ev, kMaxEvents, at, &silent, 0);
+    CHECK(m == 1 && !ev[0].on && ev[0].key == 60 && ev[0].frame == 6000 && h.held[60] == 0);
+    CHECK(h.next_bar(64, sr) == 0);   // nothing playing: a change happens at once
+}
+
+void test_groove_commands() {
+    GrooveControl c("waltz", 0, false);
+    const int waltz = find_groove("waltz");
+    const auto& g = grooves();
+    auto next = c.handle("]\r");
+    CHECK(next.has_pattern && next.pattern.name == g[size_t(waltz) + 1].name && next.tempo == g[size_t(waltz) + 1].tempo);
+    CHECK(c.handle("[").pattern.name == "waltz");
+    CHECK(c.handle("tempo 133").tempo == 133);
+    CHECK(c.handle("groove broken").tempo == 133);
+    CHECK(c.handle("tempo auto").tempo == g[size_t(find_groove("broken"))].tempo);
+    CHECK(c.handle("vary").pattern.loop_beats == 64);
+    CHECK(c.handle("groove 1").pattern.name == g[0].name);
+    CHECK(c.handle("[").pattern.name == g.back().name);
+    CHECK(c.handle("]").pattern.name == g[0].name);
+    CHECK(c.handle("groove chord").pattern.name == "chord");
+    CHECK(!c.handle("groove nope").has_pattern);
+    CHECK(c.handle("tempo fast").tempo == 0);
+    CHECK(!c.handle("chain").handled);
+    CHECK(!c.handle("").handled);
+}
+
+void number(std::string* s, std::uint32_t v, int bytes) {
+    for (int i = bytes - 1; i >= 0; --i) *s += static_cast<char>(v >> (8 * i) & 255);
+}
+std::string midi_bytes(const std::string& track, int division = 96) {
+    std::string s = "MThd";
+    number(&s, 6, 4), number(&s, 1, 2), number(&s, 1, 2), number(&s, std::uint32_t(division), 2);
+    s += "MTrk";
+    number(&s, std::uint32_t(track.size()), 4);
+    return s + track;
+}
+
+void test_midi_file() {
+    using B = std::string;
+    // 3/4 at 150 BPM; an empty bar; a note on channel 1, one on 10 by running status with velocity 0 as its end.
+    const B track = B("\0\xFF\x58\x04\x03\x02\x18\x08", 8) + B("\0\xFF\x51\x03\x06\x1A\x80", 7) +
+                    B("\x82\x20\x90\x3C\x64", 5) + B("\x60\x80\x3C\0", 4) + B("\0\x99\x24\x7F", 4) +
+                    B("\x30\x24\0", 3) + B("\0\xFF\x2F\0", 4);
+    MidiSong song;
+    std::string error;
+    CHECK(parse_midi(midi_bytes(track), &song, &error));
+    CHECK(song.notes.size() == 2 && std::fabs(song.tempo - 150) < 0.01 && song.beats_per_bar == 3);
+    CHECK((song.channels == std::vector<int>{1, 10}));
+    const Pattern all = song.pattern(), drums = song.pattern(10);
+    CHECK(all.loop_beats == 3 && all.notes.size() == 2 && all.notes[0].beat == 0 && all.notes[0].length == 1);
+    CHECK(drums.notes.size() == 1 && drums.notes[0].beat == 1 && drums.notes[0].length == 0.5 && drums.notes[0].key == 36);
+    CHECK(!parse_midi("RIFF and something else", &song, &error) && !error.empty());
+    CHECK(!parse_midi(midi_bytes(B("\0\xFF\x2F\0", 4)), &song, &error));
+    CHECK(!parse_midi(midi_bytes(track, 0), &song, &error));
+    // Damaged files end in an error or in notes, never anything worse.
+    const B good = midi_bytes(track);
+    std::uint32_t seed = 1;
+    for (int i = 0; i < 20000; ++i) {
+        B bad = good.substr(0, 14 + (seed >> 8) % (good.size() - 13));
+        for (int k = 0; k < 4; ++k) {
+            seed = seed * 1664525u + 1013904223u;
+            bad[(seed >> 8) % bad.size()] = static_cast<char>(seed >> 24);
+        }
+        MidiSong s;
+        if (parse_midi(bad, &s, &error)) (void)s.pattern();
+    }
+    // Indexed or not, a pattern plays the same events.
+    for (const char* name : {"chord", "drums", "shuffle", "bonkers"}) {
+        Pattern a;
+        CHECK(make_pattern(name, &a));
+        Pattern b = a;
+        index_pattern(&b);
+        ScheduledEvent x[kMaxEvents], y[kMaxEvents];
+        bool same = true;
+        const auto less = [](const ScheduledEvent& p, const ScheduledEvent& q) {
+            return std::tie(p.frame, p.on, p.key, p.velocity) < std::tie(q.frame, q.on, q.key, q.velocity);
+        };
+        for (std::int64_t at = 0; at < 48000 * 60; at += 256) {
+            const int n = schedule(a, at, 256, 48000, 133, x, kMaxEvents), m = schedule(b, at, 256, 48000, 133, y, kMaxEvents);
+            std::sort(x, x + n, less), std::sort(y, y + m, less);
+            same = same && n == m;
+            for (int i = 0; i < n && same; ++i) same = !less(x[i], y[i]) && !less(y[i], x[i]);
+        }
+        CHECK(same);
+    }
+}
+
+void test_library() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("jhl-library-" + std::to_string(std::random_device{}()));
+#ifdef _WIN32
+    _putenv_s("JUCE_HOTLOAD_STATE_DIR", dir.string().c_str());
+#else
+    setenv("JUCE_HOTLOAD_STATE_DIR", dir.string().c_str(), 1);
+#endif
+    seed_library();
+    std::vector<std::string> names;
+    int files = 0;
+    for (const auto& g : library()) {
+        names.push_back(g.name);
+        for (const auto& i : g.items) {
+            if (i.builtin) continue;
+            ++files;
+            MidiSong song;
+            std::string error;
+            // Every starter file reads back, with its tempo and notes that fit a loop.
+            CHECK(read_midi(library_file(i.id), &song, &error) && song.tempo > 0 && !song.notes.empty());
+            CHECK(song.pattern().loop_beats >= 4 && library_group(i.id) == g.name);
+        }
+    }
+    CHECK((names == std::vector<std::string>{"Drums", "Bass", "Chords", "Arps", "Leads", "Pads", "Checks"}));
+    CHECK(files >= 12 && library()[0].items.size() > grooves().size());
+    // What you delete stays deleted.
+    fs::remove(library_file("Bass/Acid"));
+    seed_library();
+    CHECK(library_file("Bass/Acid").empty() && !library_file("Walking").empty());
+    // Drums are not transposed; the rest is, and nothing falls off the keyboard.
+    CHECK(!library_pitched("backbeat") && !library_pitched("Drums/Motorik") && !library_pitched("kit"));
+    CHECK(library_pitched("chord") && library_pitched("Bass/Walking") && library_pitched("Mine/x"));
+    Pattern climb;
+    CHECK(make_pattern("climb", &climb));
+    const Pattern up = transposed(climb, 40);
+    CHECK(up.notes.size() < climb.notes.size() && up.notes.front().key == climb.notes.front().key + 40);
+    CHECK(library_drop_folder("Bass") == library_folder() / "Bass" && library_drop_folder("../x") == library_folder());
+    // A group's subfolders are its genres: a file there is in the group, with the genre.
+    fs::create_directories(library_folder() / "Bass" / "Jazz" / "Deeper");
+    fs::copy_file(library_file("Bass/Walking"), library_folder() / "Bass" / "Jazz" / "Walk.mid");
+    fs::copy_file(library_file("Bass/Walking"), library_folder() / "Bass" / "Jazz" / "Deeper" / "Walk2.mid");
+    std::string jazz, deeper, plain = "?";
+    for (const auto& g : library())
+        for (const auto& i : g.items) {
+            if (i.id == "Bass/Jazz/Walk") jazz = g.name + ":" + i.genre;
+            if (i.id == "Bass/Jazz/Deeper/Walk2") deeper = g.name + ":" + i.genre;
+            if (i.id == "Bass/Walking") plain = i.genre;
+        }
+    CHECK(jazz == "Bass:Jazz" && deeper == "Bass:Jazz" && plain.empty());
+    CHECK(library_group("Bass/Jazz/Walk") == "Bass" && library_pitched("Bass/Jazz/Walk") && !library_file("Walk").empty());
+    CHECK(library_drop_folder("Bass/Jazz") == library_folder() / "Bass" / "Jazz");
+    CHECK(library_drop_folder("Bass/../Bass") == library_folder() && library_drop_folder("Bass/Jazz/Deeper") == library_folder());
+    CHECK(library_drop_folder("Bass/Rock") == library_folder() && library_drop_folder("Bass/") == library_folder());
+    fs::remove_all(dir);
+#ifdef _WIN32
+    _putenv_s("JUCE_HOTLOAD_STATE_DIR", "");
+#else
+    unsetenv("JUCE_HOTLOAD_STATE_DIR");
+#endif
+}
+
 int main() {
+    test_midi_file();
+    test_library();
+    test_grooves();
+    test_change_at_bar();
+    test_groove_commands();
     test_pattern_schedule();
     test_shared_audio();
     test_build_copies();

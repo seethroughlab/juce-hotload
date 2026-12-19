@@ -56,15 +56,17 @@ struct LiveTarget {
 };
 
 constexpr int kMaxEffects = 8;
+constexpr int kSlots = kMaxEffects + 1;   // the effects, and an instrument in front of the plugin
 
 class LiveHost {
 public:
     LiveHost();
     ~LiveHost();
     // Opens the device and plays `first` (already attached by its helper). `slots` are the effects (each attached
-    // too; at most kMaxEffects), slot i being slots[i]; `order` the slots played, in turn.
+    // too; at most kSlots), slot i being slots[i]; `order` the slots played, in turn;
+    // `front` the slot of an instrument that plays the notes into the plugin, or -1 (the plugin plays them itself).
     bool start(const LiveOptions& o, LiveTarget first, const std::vector<LiveTarget>& slots,
-               const std::vector<int>& order, std::string* error);
+               const std::vector<int>& order, std::string* error, int front = -1);
     // Stops sending blocks to the effect in `slot`, at once: the plugin's sound goes past it. For an effect that
     // crashed or hangs; set_effect_bypass(slot, false) undoes it.
     void bypass_effect(int slot);
@@ -76,7 +78,8 @@ public:
 
     // A new chain: the slots to play, in turn; `added` (by slot, empty audio for none) are the slots newly filled,
     // `freed` (a bit per slot) those let go of. Returns false while an earlier change has not been taken yet.
-    bool set_chain(const std::vector<int>& order, const LiveTarget (&added)[kMaxEffects], std::uint32_t freed);
+    bool set_chain(const std::vector<int>& order, const LiveTarget (&added)[kSlots], std::uint32_t freed,
+                   int front = -1);
     // Whether the last set_chain has been taken by the audio thread.
     bool chain_applied() const;
     // The slots the audio thread has let go of since the last call (a bit per slot): their helpers can be stopped.
@@ -90,6 +93,33 @@ public:
     int sample_rate() const;
     std::string device_name() const;
     LiveStats take_stats();
+
+    // From the next bar, plays `pattern` (null: keep the current one) at `tempo` (<= 0: keep it). A change asked for
+    // before the last one has happened replaces it. Call from one thread.
+    void change_at_next_bar(const Pattern* pattern, double tempo);
+    // Stops the pattern (and the test signal) at once, or carries on from the same place. Held notes end; what is
+    // ringing rings out, and notes played by hand are still heard. A change asked for meanwhile happens right away.
+    void set_paused(bool paused);
+    bool paused() const;
+    std::uint64_t changes() const;   // how many have happened
+
+    // A note played by hand, on top of the pattern, heard from the next block. From any thread.
+    void play_note(bool on, int key, float velocity);
+
+    // What went into the plugin lately: the last note-ons, oldest first, and where the beat is.
+    struct PlayedNote {
+        std::uint64_t number = 0;   // counts up from 1
+        int key = 0;
+        float velocity = 0;
+        bool live = false;          // by hand, not from the pattern
+    };
+    std::vector<PlayedNote> played() const;
+    double beats() const;
+
+    // What has been heard: the last `seconds` (at most kKeptSeconds) as interleaved stereo. While it plays, or after.
+    static constexpr int kKeptSeconds = 300;
+    std::vector<float> heard(double seconds) const;
+    double tempo() const;
 
     struct Impl;
 

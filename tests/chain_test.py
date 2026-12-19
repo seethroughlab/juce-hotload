@@ -12,6 +12,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
+import wave
 
 APP, SYNTH, SYNTH2, GAIN = sys.argv[1:5]
 failures = 0
@@ -295,6 +297,95 @@ def chains(ev):
     return [[os.path.basename(x["path"]) for x in c["effects"]] for c in of(ev, "chain")]
 
 
+# The plugin's own settings are there the next time, unless it starts fresh. The gain is the plugin here: its state is
+# its gain, which this variable sets.
+forget()
+TONE = ["--input", "sine"]
+rc, r, err, ev = live([], *TONE, plugin=GAIN, env={"JHL_TEST_GAIN_START": "0.25"}, seconds=2)
+low = r.get("peak", 0)
+rc, r, err, ev = live([], *TONE, plugin=GAIN, seconds=2)
+check("the plugin's settings come back", low > 0 and abs(r.get("peak", 0) / low - 1) < 0.05
+      and len(of(ev, "settings_restored")) == 1, f"{low}, {r.get('peak')}")
+rc, r, err, ev = live([], *TONE, "--fresh", plugin=GAIN, seconds=2)
+check("--fresh starts without them", abs(r.get("peak", 0) / low - 2) < 0.1 and not of(ev, "settings_restored"), str(r))
+
+# The beat chosen last is there the next time; --attached ends with whoever started it.
+def beat(*args, say=(), plugin=SYNTH):
+    p = subprocess.Popen([APP, "play", plugin, "--null-device", "--json", "--no-window", "--attached", *args],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    url = None
+    for line in p.stdout:
+        for x in events(line):
+            url = x.get("url", url)
+        if '"event":"playing"' in line:
+            break
+    time.sleep(0.7)
+    for line in say:
+        p.stdin.write(line + "\n")
+        p.stdin.flush()
+        time.sleep(0.7)
+    with urllib.request.urlopen(url + "state", timeout=5) as r:
+        state = json.loads(r.read())
+    p.stdin.close()
+    try:
+        p.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        return state, None
+    return state, p.returncode
+
+
+forget()
+a, rc = beat()
+check("nothing remembered: the chord", a["pattern"] == "chord" and rc == 0, f"{a['pattern']} {rc}")
+a, rc = beat(say=["groove waltz", "tempo 90"])
+b, rc2 = beat()
+check("the beat comes back, with its tempo", rc == rc2 == 0 and b["pattern"] == "waltz" and abs(b["tempo"] - 90) < 0.01,
+      f"{a['pattern']} {b['pattern']} {b['tempo']}")
+beat(say=["groove none"])
+b, rc = beat()
+check("no beat is not remembered, the one before is", b["pattern"] == "waltz", b["pattern"])
+b, rc = beat("--fresh")
+check("--fresh starts without it", b["pattern"] == "chord", b["pattern"])
+forget()
+
+# What was heard can be saved, and there is a log.
+forget()
+rc, r, err, ev = live([(2.0, "save"), (2.2, "save 0.01"), (2.4, "save x"), (2.6, "groove waltz")], seconds=4)
+saved = of(ev, "saved")
+ok = len(saved) == 2 and 1.5 < saved[0]["seconds"] < 3.5 and 0.4 < saved[1]["seconds"] <= 0.61
+check("save writes what was heard", ok and len(of(ev, "command_error")) == 1, str(saved) + str(of(ev, "command_error")))
+if ok:
+    with wave.open(saved[0]["file"]) as w:
+        raw = w.readframes(w.getnframes())
+        loud = max(abs(int.from_bytes(raw[i:i + 3], "little", signed=True)) for i in range(0, len(raw), 3)) / 8388607
+        check("as a stereo WAV at full level", w.getnchannels() == 2 and w.getsampwidth() == 3
+              and abs(loud - min(1.0, base_peak)) < 0.05, str(loud))
+log = open(sorted(glob.glob(os.path.join(MEMORY, "logs", "*.log")))[-1]).read()
+check("the log tells what happened", all(x in log for x in ("Playing ", "Saved the last", "waltz", "Ended: ")), log[-400:])
+rc, r, err, ev = live([], seconds=11.5)
+check("the end of a longer session is kept by itself", len(of(ev, "kept")) == 1 and os.path.getsize(of(ev, "kept")[0]["file"]) > 1e6,
+      str(of(ev, "kept")))
+
+# An instrument before an effect under development: it plays into it, is remembered, and comes out again.
+forget()
+rc, r, err, ev = live([(0.5, f"instrument {SYNTH}"), (3.4, "chain"), (3.6, "instrument off"), (3.8, "chain")],
+                      plugin=GAIN, seconds=6)
+check("an instrument plays into an effect (gain 0.5)", rc == 0 and near_all(ratios(ev, 2.0, 3.4), 0.5),
+      f"rc {rc}, {ratios(ev)}, {err.strip()[-300:]}")
+check("with no late blocks", r.get("late", 1) <= LATE_OK, str(r))
+c = of(ev, "chain")
+check("chain shows it, then not", len(c) == 2 and c[0]["instrument"]["path"] == SYNTH and c[1]["instrument"] is None, str(c))
+rc, r, err, ev = live([(0.3, f"instrument {GAIN}"), (0.6, f"instrument {SYNTH}")], plugin=GAIN, seconds=2)
+check("an effect is refused as the instrument", any("not an instrument" in x["error"] for x in of(ev, "command_error")),
+      str(of(ev, "command_error")))
+rc, r, err, ev = live([(0.3, "chain")], plugin=GAIN, seconds=2)
+check("the instrument is there the next time", rc == 0 and len(of(ev, "instrument")) == 1
+      and near_all(ratios(ev, 1.0), 0.5), f"{of(ev, 'instrument')}, {ratios(ev)}")
+rc, r, err, ev = live([(0.3, f"instrument {SYNTH}")], seconds=1)
+check("no instrument goes before an instrument", len(of(ev, "command_error")) == 1, str(of(ev, "command_error")))
+forget()
+
 # chain lists; add mid-play halves the level, remove restores it, neither costs a late block.
 forget()
 rc, r, err, ev = live([(0.5, "chain"), (1.0, "add test gain"), (2.6, "chain"), (3.5, "remove 1"), (3.6, "chain")],
@@ -352,7 +443,7 @@ forget()
 rc, r, err, ev = live([(0.5, "add test gain"), (1.0, "add echo gain"), (1.5, "bypass 2")], seconds=2.5,
                       env={"JHL_TEST_GAIN_START": "0.25"})
 check("a run with chain changes", rc == 0 and len(of(ev, "effect_added")) == 2, str(of(ev, "effect_added")))
-rc, r, err, ev = live([(0.5, "chain")], seconds=2)
+rc, r, err, ev = live([(0.5, "chain")], seconds=3)
 fx = of(ev, "effect")
 check("the next run restores the chain", [os.path.basename(x["path"]) for x in fx] == ["Test Gain.clap",
       "Echo Gain.clap"] and all(x.get("from") == "memory" and x["state"] == "restored" for x in fx), str(fx))
@@ -360,7 +451,7 @@ check("with its bypass", [x["bypassed"] for x in of(ev, "chain")[0]["effects"]] 
       else False, str(of(ev, "chain")))
 check("and its state (gain 0.25)", near_all(ratios(ev, 1.2), 0.25), str(ratios(ev)))
 # --then replaces it.
-rc, r, err, ev = live([(0.5, "chain")], "--then", GAIN, seconds=2)
+rc, r, err, ev = live([(0.5, "chain")], "--then", GAIN, seconds=3)
 check("--then replaces the remembered chain", chains(ev) == [[os.path.basename(GAIN)]], str(chains(ev)))
 check("and is heard alone (gain 0.5)", near_all(ratios(ev, 1.2), 0.5), str(ratios(ev)))
 rc, r, err, ev = live([(0.5, "chain")], seconds=1.5)

@@ -12,6 +12,8 @@
 //
 //   {"version": 2, "played": "/path/to/project",
 //    "window": {"x": 120, "y": 80, "w": 600, "h": 400},          // the plugin's window, or null
+//    "plugin": {"id": "<plugin id>", "state": "<base64>"},       // its settings as they were left
+//    "beat": {"pattern": "bonkers", "tempo": 0, "vary": false, "midi": "/x/y.mid"},   // tempo 0: the groove's own
 //    "effects": [{"path": "/Library/.../Reverb.vst3", "id": "<plugin id>", "name": "Reverb",
 //                 "state": "<base64>", "window": {...} | null, "in_chain": true, "bypassed": false}]}
 //

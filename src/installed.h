@@ -25,4 +25,7 @@ std::vector<fs::path> plugin_folders();
 // path is taken as it is, if it exists.
 std::vector<fs::path> find_installed(const std::string& query);
 
+// Every bundle in plugin_folders(), by name.
+std::vector<fs::path> list_installed();
+
 }   // namespace hotload

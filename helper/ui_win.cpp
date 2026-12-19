@@ -118,6 +118,14 @@ public:
 
     LRESULT handle(UINT msg, WPARAM wp, LPARAM lp) {
         switch (msg) {
+            case WM_KEYDOWN:
+                // The window itself has the keyboard (the editor's own child window would take the keys it uses).
+                if (wp == VK_SPACE && !(lp & (1 << 30)) && GetKeyState(VK_CONTROL) >= 0 && GetKeyState(VK_MENU) >= 0 &&
+                    GetKeyState(VK_SHIFT) >= 0) {
+                    if (delegate) delegate->window_space_pressed();
+                    return 0;
+                }
+                break;
             case WM_CLOSE:
                 if (delegate) delegate->window_close_requested();
                 return 0;   // the delegate destroys the window, once the plugin's editor is out of it

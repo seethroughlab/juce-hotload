@@ -34,6 +34,45 @@ helper**, **played live**, **reloaded on every build**, with **the plugin's wind
   `bass`, `climb` across the whole range, `hit` on every beat, or for drum plugins `drums`, a two-bar groove on
   General MIDI drum notes, and `kit`, every GM drum note in turn), with tempo and position for plugins that sync
   to the host. An effect gets a test signal (`pulse` on every beat, `sine`, `noise`).
+- **Has a library of drum grooves.** Two dozen of them, from sparse to dense, straight to swung, in 3, 4, 5 and 7,
+  all on eight core GM drum notes (`juce-hotload grooves` lists them). Start on one with `--pattern broken`, then
+  type while it plays, each followed by Enter: `]` next, `[` previous, `groove waltz`, `tempo 140` (kept for every
+  groove; `tempo auto` to undo), `vary` (each repeat a little different, with fills; or start with `--vary`). The
+  change lands on the next bar line.
+- **Shows the chain and the notes.** `play` opens a window (macOS; a page in your browser elsewhere, or with
+  `--browser`) laid out like a DAW's: a transport bar (pause, tempo, bar and beat, transpose, MIDI in, Save last
+  5 min), a browser of what to play on the left, the notes going in, and the chain along the bottom, from what
+  feeds your plugin through your plugin and its effects to the output, with each one's CPU and a level meter. Add,
+  bypass, move and remove effects there, and play drums or notes from it. Everything on it is also a typed command.
+  `--no-panel` leaves it out. Space pauses and plays, there or in a plugin's window (unless the plugin uses space).
+- **Hears your keyboard and pads.** Notes from every MIDI device play on top of the beat (`groove none` for just
+  you); plug one in at any time. `midi` lists them, `midi 2` hears only that one, `midi off` none. Notes only for
+  now: no pitch bend, aftertouch or controllers.
+- **Plays from a MIDI library you can see.** `~/Music/juce-hotload/MIDI` starts with a folder for each kind of
+  part (Drums, Bass, Chords, Arps, Leads, Pads), a few short phrases in each, written for juce-hotload; add your own
+  files and folders in Finder, delete what you don't want. The window's **What it plays** has a tab for each folder,
+  with the built-in patterns that fit it (the grooves under Drums, `chord`, `arp` and `bass` under theirs, the test
+  patterns under Checks); it opens on Drums for a drum plugin, Chords for anything else, then on what you played
+  last. Files dropped on the window go in the folder of the tab shown. Typed: `files` lists them, `load Bass/Walking`
+  (or any file's path; `--midi FILE` at the start), `library` shows the folder. Files loop in whole bars at their own
+  tempo; `channel 10` plays one channel; tempo changes inside a file are not followed.
+- **Transposes.** `transpose -3` (or Transpose on the window) moves what plays by semitones, for a bass line or a
+  chord file to suit your instrument's range; drums are never transposed. It is remembered with the beat.
+- **Puts an instrument before your effect.** `instrument NAME` (or the page, or `--instrument NAME`) plays an
+  installed instrument into the effect you are building, in place of the test signal. It is remembered, with its
+  settings; `instrument off` takes it out.
+- **Is an app, too (macOS).** The build makes `juce-hotload.app`: drag it to Applications, open it, and choose your
+  project's folder (or a built `.vst3` or `.clap`), or drop one on its icon. No terminal needed. Closing its window
+  leaves the sound playing; Cmd-Q stops it. To keep macOS from asking for permissions again after each build, sign it
+  as yourself: `-DJUCE_HOTLOAD_SIGN_IDENTITY="<identity>"`.
+- **Keeps the last five minutes you heard.** `save` (or **Save that** on the page) writes them as a WAV file in
+  `Music/juce-hotload`; `save 1` only the last minute. When you quit, the end of the session is kept as
+  "<plugin> last session.wav", replaced each time.
+- **Picks up where you left off.** The plugin's settings, the chain and the beat come back the next time. `--fresh` starts
+  without them.
+- **Writes a log of each session**: the beats, chain changes, reloads and late blocks, with their times, in the `logs`
+  folder beside the remembered sessions (macOS: `~/Library/Application Support/juce-hotload/logs`). The last 50 are
+  kept, and nothing is sent anywhere.
 - **Opens the plugin's window.** The plugin's own editor opens in a window when `play` starts (`--no-window` to
   skip). Each new build's window opens where the last one was, at its size if the editor can resize. Closing it
   does not stop playing; a rebuild opens it again, or type `w` and Enter. The helper runs a real message loop on
@@ -93,6 +132,7 @@ blocks were on time, the slowest block as a share of its time, and the peak leve
 ```
 juce-hotload play path/to/your/project                     # its VST3, most recent configuration
 juce-hotload play path/to/your/project --plugin MySynth --format clap --config Debug --pattern arp
+juce-hotload play path/to/your/drums --pattern broken --vary
 juce-hotload play "path/to/My Effect.vst3" --input pulse   # one bundle, reloaded when it changes
 juce-hotload play path/to/your/project --then "/Library/Audio/Plug-Ins/VST3/Some Reverb.vst3"
 juce-hotload play path/to/your/project --then a.vst3 --then b.clap --no-window
@@ -126,7 +166,7 @@ so they need no third-party plugin and no sound card (the window tests open real
 
 ## Not yet
 
-MIDI from a keyboard, audio input for effects, `.mid` files as patterns, Projucer projects: see the design doc.
+Audio input for effects, `.mid` files as patterns, Projucer projects: see the design doc.
 
 ## Licence
 

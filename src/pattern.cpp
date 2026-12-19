@@ -1,10 +1,16 @@
 #include "pattern.h"
 
+#include "grooves.h"
+
+#include <algorithm>
 #include <cmath>
+#include <limits>
+#include <cstdint>
+#include <utility>
 
 namespace hotload {
 
-const char* pattern_names() { return "chord, arp, bass, climb, hit, drums, kit, none"; }
+const char* pattern_names() { return "chord, arp, bass, climb, hit, drums, kit, none, or a groove (juce-hotload grooves)"; }
 
 bool make_pattern(const std::string& name, Pattern* out) {
     Pattern p;
@@ -67,10 +73,33 @@ bool make_pattern(const std::string& name, Pattern* out) {
     } else if (name == "none") {
         p.loop_beats = 4;
     } else {
-        return false;
+        return make_groove(name, false, out);
     }
     *out = std::move(p);
     return true;
+}
+
+void index_pattern(Pattern* p) {
+    p->edges.clear();
+    if (p->loop_beats <= 0) return;
+    for (int i = 0; i < int(p->notes.size()); ++i) {
+        const PatternNote& n = p->notes[size_t(i)];
+        p->edges.push_back({n.beat, true, i});
+        p->edges.push_back({std::fmod(n.beat + n.length, p->loop_beats), false, i});
+    }
+    std::sort(p->edges.begin(), p->edges.end(), [](const Pattern::Edge& a, const Pattern::Edge& b) { return a.at < b.at; });
+}
+
+Pattern transposed(const Pattern& p, int semitones) {
+    if (semitones == 0) return p;
+    Pattern out = p;
+    out.notes.clear();
+    for (PatternNote n : p.notes) {
+        n.key += semitones;
+        if (n.key >= 0 && n.key <= 127) out.notes.push_back(n);
+    }
+    if (!p.edges.empty()) index_pattern(&out);
+    return out;
 }
 
 int schedule(const Pattern& p, std::int64_t sample_pos, int frames, double sample_rate, double tempo,
@@ -90,7 +119,20 @@ int schedule(const Pattern& p, std::int64_t sample_pos, int frames, double sampl
         if (f >= end || count >= max) return;
         out[count++] = {static_cast<int>(f - sample_pos), on, n.key, n.velocity};
     };
-    for (const auto& n : p.notes) {
+    if (!p.edges.empty()) {
+        // Only the edges near this block, in each repeat it touches; a sample to spare on both sides.
+        const double b0 = (double(sample_pos) - 1) / fpb, b1 = (double(end) + 1) / fpb;
+        for (double k = std::floor(b0 / L); k * L <= b1; k += 1) {
+            auto e = std::lower_bound(p.edges.begin(), p.edges.end(), b0 - k * L,
+                                      [](const Pattern::Edge& x, double at) { return x.at < at; });
+            for (; e != p.edges.end() && e->at + k * L <= b1; ++e) {
+                const std::int64_t f = frame_of(e->at, k);
+                const PatternNote& n = p.notes[size_t(e->note)];
+                if (f >= sample_pos && f < end && count < max)
+                    out[count++] = {static_cast<int>(f - sample_pos), e->on, n.key, n.velocity};
+            }
+        }
+    } else for (const auto& n : p.notes) {
         emit(n.beat, true, n);
         emit(std::fmod(n.beat + n.length, L), false, n);
     }
@@ -105,6 +147,63 @@ int schedule(const Pattern& p, std::int64_t sample_pos, int frames, double sampl
         out[j + 1] = e;
     }
     return count;
+}
+
+int Sequencer::next_bar(int frames, double sample_rate) const {
+    if (pattern.notes.empty()) return 0;
+    const double fpb = sample_rate * 60.0 / tempo;
+    const double bar = pattern.beats_per_bar > 0 ? pattern.beats_per_bar : 4.0;
+    double k = std::floor(double(frame) / fpb / bar);
+    while (std::llround(k * bar * fpb) < frame) k += 1;
+    const std::int64_t f = std::llround(k * bar * fpb) - frame;
+    return f < frames ? static_cast<int>(f) : -1;
+}
+
+int Sequencer::release_held(ScheduledEvent* out, int max) {
+    int count = 0;
+    for (int k = 0; k < 128 && count < max; ++k)
+        if (held[k] > 0) {
+            out[count++] = {0, false, k, 0.0f};
+            held[k] = 0;
+        }
+    return count;
+}
+
+void Sequencer::skip_to_bar(double sample_rate) {
+    const int n = next_bar(std::numeric_limits<int>::max(), sample_rate);
+    if (n <= 0) return;
+    frame += n;
+    beats += double(n) * tempo / (sample_rate * 60.0);
+}
+
+int Sequencer::advance(int frames, double sample_rate, ScheduledEvent* out, int max, int at, Pattern* next,
+                       double next_tempo) {
+    auto play = [&](int count, int from, int n) {
+        const int m = schedule(pattern, frame, n, sample_rate, tempo, out + count, max - count);
+        for (int i = count; i < count + m; ++i) {
+            out[i].frame += from;
+            held[out[i].key & 127] = out[i].on ? out[i].velocity : 0.0f;
+        }
+        frame += n;
+        beats += double(n) * tempo / (sample_rate * 60.0);
+        return count + m;
+    };
+    if (at < 0) return play(0, 0, frames);
+    int count = play(0, 0, at);
+    const double bar = pattern.beats_per_bar > 0 ? pattern.beats_per_bar : 4.0;
+    const double bar_beat = std::round(double(frame) * tempo / (sample_rate * 60.0) / bar) * bar;
+    if (next) {
+        for (int k = 0; k < 128 && count < max; ++k)
+            if (held[k] > 0) {
+                out[count++] = {at, false, k, 0.0f};
+                held[k] = 0;
+            }
+        std::swap(pattern, *next);
+        frame = 0;
+    }
+    if (next_tempo > 0) tempo = next_tempo;
+    if (!next) frame = std::llround(bar_beat * sample_rate * 60.0 / tempo);
+    return play(count, at, frames - at);
 }
 
 }   // namespace hotload
