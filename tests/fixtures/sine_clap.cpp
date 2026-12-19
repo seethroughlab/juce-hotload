@@ -17,6 +17,8 @@
 #include <cstring>
 #include <thread>
 
+#include "test_gui.h"
+
 namespace {
 
 struct Voice { int key = -1; double phase = 0; };
@@ -144,6 +146,7 @@ const void* p_get_extension(const clap_plugin*, const char* id) {
     if (!std::strcmp(id, CLAP_EXT_AUDIO_PORTS)) return &audio_ports;
     if (!std::strcmp(id, CLAP_EXT_NOTE_PORTS)) return &note_ports;
     if (!std::strcmp(id, CLAP_EXT_STATE)) return &state;
+    if (!std::strcmp(id, CLAP_EXT_GUI)) return test_gui::extension();
     return nullptr;
 }
 void p_on_main_thread(const clap_plugin*) {}

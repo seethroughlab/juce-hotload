@@ -11,7 +11,19 @@
 //   {"cmd":"attach","shm":"/jhl.123.1","sample_rate":48000,"block":256}
 //       starts live processing: a real-time thread answers the app's blocks in shared memory (src/ipc.h)
 //   {"cmd":"detach"}
+//   {"cmd":"open_window","title":"My Synth","frame":{"x":100,"y":80,"w":600,"h":400},"activate":true,"cascade":0}
+//       opens the plugin's editor in a window of its own: at the frame's position (if on a screen), at its size
+//       (if the editor can resize); with no frame, `cascade` steps from where new windows go.
+//       -> {"ok":true,"frame":{...},"resizable":true}
+//   {"cmd":"window_frame"}               -> {"ok":true,"open":true,"frame":{...},"focused":false}
+//   {"cmd":"close_window"}               -> {"ok":true,"frame":{...}|null}
 //   {"cmd":"quit"}
+// And one line the helper sends unasked, with no "id":
+//   {"event":"window_closed","frame":{...}}   the user closed the window (playing carries on)
+//
+// Threads: the main thread runs the platform's message loop (ui.h), and every command runs there, so a plugin's
+// editor and its timers work as in a DAW. Another thread reads stdin and posts each line to it. Audio is processed
+// on the live thread.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -22,6 +34,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -41,6 +54,7 @@
 
 #include "ipc.h"
 #include "plugin.h"
+#include "ui.h"
 
 namespace {
 
@@ -285,6 +299,118 @@ void attach(Plugin& plugin, Live& live, const json& req) {
     reply({{"ok", true}}, req);
 }
 
+json frame_json(const ui::Frame& f) { return {{"x", f.x}, {"y", f.y}, {"w", f.w}, {"h", f.h}}; }
+
+// The plugin's editor and the window it is in.
+class Editor final : public ui::WindowDelegate, public EditorListener {
+public:
+    bool is_open() const { return window_ != nullptr; }
+
+    void open(Plugin& plugin, const json& req) {
+        if (window_) {
+            window_->show(req.value("activate", true));
+            return reply({{"ok", true}, {"frame", frame_json(window_->frame())}, {"resizable", resizable_}}, req);
+        }
+        if (!plugin.has_editor()) return fail("the plugin has no editor", req);
+        // The remembered frame: its position always, its size when the editor can take it.
+        ui::Frame at;
+        bool have_at = false, have_size = false;
+        if (const auto f = req.find("frame"); f != req.end() && f->is_object()) {
+            at.x = f->value("x", 0);
+            at.y = f->value("y", 0);
+            at.w = f->value("w", 0);
+            at.h = f->value("h", 0);
+            have_at = true;
+            have_size = at.w > 0 && at.h > 0;
+        }
+        std::string error;
+        // The window first, so the editor can be told the scale of the screen it will be on.
+        window_ = ui::Window::create(req.value("title", plugin.info().name), have_size ? at.w : 400,
+                                     have_size ? at.h : 300, false, have_at ? &at : nullptr,
+                                     req.value("cascade", 0), this, &error);
+        if (!window_) return fail(error, req);
+        plugin_ = &plugin;
+        int w = 0, h = 0;
+        if (!plugin.editor_create(this, window_->scale(), &w, &h, &resizable_, &error)) {
+            plugin_ = nullptr;
+            window_.reset();
+            return fail(error, req);
+        }
+        window_->set_resizable(resizable_);
+        window_->set_content_size(w, h);
+        if (!plugin.editor_attach(window_->native_parent(), &error)) {
+            close();
+            return fail(error, req);
+        }
+        if (resizable_ && have_size && (at.w != w || at.h != h)) {
+            int cw = at.w, ch = at.h;
+            plugin.editor_constrain(&cw, &ch);
+            if (cw > 0 && ch > 0) {
+                window_->set_content_size(cw, ch);
+                plugin.editor_set_size(cw, ch);
+            }
+        }
+        window_->show(req.value("activate", true));
+        reply({{"ok", true}, {"frame", frame_json(window_->frame())}, {"resizable", resizable_}}, req);
+    }
+
+    // Takes the editor out of the window, then the window down.
+    void close() {
+        ++generation_;
+        if (plugin_) plugin_->editor_destroy();
+        plugin_ = nullptr;
+        if (window_) window_->hide();
+        window_.reset();
+    }
+
+    json frame() { return window_ ? frame_json(window_->frame()) : json(nullptr); }
+    bool focused() { return window_ && window_->focused(); }
+
+    // --- ui::WindowDelegate ---
+    void window_close_requested() override { close_later(); }
+    void window_constrain(int* w, int* h) override {
+        if (plugin_) plugin_->editor_constrain(w, h);
+    }
+    void window_resized(int w, int h) override {
+        if (plugin_) plugin_->editor_set_size(w, h);
+    }
+    void window_scale_changed(double scale) override {
+        int w = 0, h = 0;
+        if (plugin_ && window_ && plugin_->editor_set_scale(scale, &w, &h) && w > 0 && h > 0)
+            window_->set_content_size(w, h);
+    }
+
+    // --- EditorListener ---
+    bool editor_wants_size(int w, int h) override {
+        if (!window_ || w <= 0 || h <= 0) return false;
+        window_->set_content_size(w, h);
+        return true;
+    }
+    void editor_resizable_changed(bool resizable) override {
+        resizable_ = resizable;
+        if (window_) window_->set_resizable(resizable);
+    }
+    void editor_closed() override { close_later(); }
+
+private:
+    // Not from inside the window's own callback: from the loop, a moment later.
+    void close_later() {
+        if (!window_) return;
+        const int gen = generation_;
+        const ui::Frame f = window_->frame();
+        ui::post([this, gen, f] {
+            if (gen != generation_ || !window_) return;
+            close();
+            reply({{"event", "window_closed"}, {"frame", frame_json(f)}}, json::object());
+        });
+    }
+
+    Plugin* plugin_ = nullptr;
+    std::unique_ptr<ui::Window> window_;
+    bool resizable_ = false;
+    int generation_ = 0;
+};
+
 json info_json(const PluginInfo& i) {
     return {{"format", i.format}, {"name", i.name},     {"vendor", i.vendor},   {"version", i.version},
             {"id", i.id},         {"instrument", i.instrument}, {"inputs", i.inputs}, {"outputs", i.outputs},
@@ -297,6 +423,89 @@ bool ends_with(const std::string& s, const std::string& suf) {
                       [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == b; });
 }
 
+// Everything the commands work on. Lives until the process ends: posted work may still name it.
+struct HelperState {
+    std::unique_ptr<Plugin> plugin;
+    Live live;
+    Editor editor;
+    bool quitting = false;
+};
+HelperState g;
+
+// Takes everything down in order, on the main thread, and ends the message loop.
+void finish() {
+    if (g.quitting) return;
+    g.quitting = true;
+    g.editor.close();
+    if (g.plugin) detach(*g.plugin, g.live);
+    // Destructors run for the plugin object; its code is never unloaded (the process ends instead).
+    g.plugin.reset();
+    std::fflush(g_proto);
+    ui::quit();
+}
+
+void handle(const std::string& text) {
+    if (g.quitting) return;
+    std::string line = text;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty()) return;
+    json req = json::parse(line, nullptr, false);
+    if (req.is_discarded() || !req.is_object()) return fail("not a JSON object", json::object());
+    const std::string cmd = req.value("cmd", "");
+    auto& plugin = g.plugin;
+    if (cmd == "quit") {
+        g.editor.close();
+        if (plugin) detach(*plugin, g.live);
+        reply({{"ok", true}}, req);
+        return finish();
+    }
+    if (cmd == "load") {
+        if (plugin) return fail("a plugin is already loaded; start a new helper", req);
+        const std::string path = req.value("path", "");
+        std::string format = req.value("format", "");
+        if (format.empty()) {
+            std::string p = path;
+            while (!p.empty() && (p.back() == '/' || p.back() == '\\')) p.pop_back();
+            format = ends_with(p, ".clap") ? "clap" : "vst3";
+        }
+        std::string error;
+        plugin = format == "clap" ? load_clap(path, req.value("plugin_id", ""), &error)
+                                  : load_vst3(path, req.value("plugin_id", ""), &error);
+        if (!plugin) return fail(error.empty() ? "cannot load the plugin" : error, req);
+        return reply({{"ok", true}, {"info", info_json(plugin->info())}}, req);
+    }
+    if (!plugin) return fail("no plugin loaded", req);
+    if (cmd == "attach") {
+        attach(*plugin, g.live, req);
+    } else if (cmd == "detach") {
+        detach(*plugin, g.live);
+        reply({{"ok", true}}, req);
+    } else if (cmd == "render") {
+        if (g.live.active) return fail("detach before rendering", req);
+        render(*plugin, req);
+    } else if (cmd == "save_state") {
+        std::vector<std::uint8_t> state;
+        if (!plugin->save_state(&state)) return fail("the plugin did not save its state", req);
+        reply({{"ok", true}, {"state", base64(state)}, {"bytes", state.size()}}, req);
+    } else if (cmd == "load_state") {
+        std::vector<std::uint8_t> state;
+        if (!unbase64(req.value("state", ""), &state)) return fail("the state is not base64", req);
+        if (!plugin->load_state(state)) return fail("the plugin did not accept the state", req);
+        reply({{"ok", true}}, req);
+    } else if (cmd == "open_window") {
+        g.editor.open(*plugin, req);
+    } else if (cmd == "window_frame") {
+        reply({{"ok", true}, {"open", g.editor.is_open()}, {"frame", g.editor.frame()}, {"focused", g.editor.focused()}},
+              req);
+    } else if (cmd == "close_window") {
+        const json f = g.editor.frame();
+        g.editor.close();
+        reply({{"ok", true}, {"frame", f}}, req);
+    } else {
+        fail("unknown command: " + cmd, req);
+    }
+}
+
 }   // namespace
 
 int main() {
@@ -307,65 +516,34 @@ int main() {
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
     isolate_stdout();
-    std::unique_ptr<Plugin> plugin;
-    Live live;
-    std::string line;
+    ui::init();
     reply({{"ok", true}, {"ready", true}}, json::object());
-    while (std::getline(std::cin, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty()) continue;
-        json req = json::parse(line, nullptr, false);
-        if (req.is_discarded() || !req.is_object()) {
-            fail("not a JSON object", json::object());
-            continue;
-        }
-        const std::string cmd = req.value("cmd", "");
-        if (cmd == "quit") {
-            if (plugin) detach(*plugin, live);
-            reply({{"ok", true}}, req);
-            break;
-        }
-        if (cmd == "load") {
-            if (plugin) { fail("a plugin is already loaded; start a new helper", req); continue; }
-            const std::string path = req.value("path", "");
-            std::string format = req.value("format", "");
-            if (format.empty()) {
-                std::string p = path;
-                while (!p.empty() && (p.back() == '/' || p.back() == '\\')) p.pop_back();
-                format = ends_with(p, ".clap") ? "clap" : "vst3";
+    // stdin is read on its own thread; each line runs on the main thread. The end of stdin (the app is gone)
+    // ends the helper. The thread is left blocked in its read when the helper quits by command.
+    std::thread([] {
+#ifdef _WIN32
+        // Straight from the pipe, not through the C runtime: a thread blocked in the runtime's read holds stdin's
+        // lock, and the runtime's exit waits for that lock.
+        const HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+        std::string buf;
+        char chunk[4096];
+        DWORD n = 0;
+        while (ReadFile(in, chunk, sizeof chunk, &n, nullptr) && n > 0) {
+            buf.append(chunk, n);
+            for (size_t nl; (nl = buf.find('\n')) != std::string::npos;) {
+                std::string line = buf.substr(0, nl);
+                buf.erase(0, nl + 1);
+                ui::post([line] { handle(line); });
             }
-            std::string error;
-            plugin = format == "clap" ? load_clap(path, req.value("plugin_id", ""), &error)
-                                      : load_vst3(path, req.value("plugin_id", ""), &error);
-            if (!plugin) { fail(error.empty() ? "cannot load the plugin" : error, req); continue; }
-            reply({{"ok", true}, {"info", info_json(plugin->info())}}, req);
-            continue;
         }
-        if (!plugin) { fail("no plugin loaded", req); continue; }
-        if (cmd == "attach") {
-            attach(*plugin, live, req);
-        } else if (cmd == "detach") {
-            detach(*plugin, live);
-            reply({{"ok", true}}, req);
-        } else if (cmd == "render") {
-            if (live.active) { fail("detach before rendering", req); continue; }
-            render(*plugin, req);
-        } else if (cmd == "save_state") {
-            std::vector<std::uint8_t> state;
-            if (!plugin->save_state(&state)) { fail("the plugin did not save its state", req); continue; }
-            reply({{"ok", true}, {"state", base64(state)}, {"bytes", state.size()}}, req);
-        } else if (cmd == "load_state") {
-            std::vector<std::uint8_t> state;
-            if (!unbase64(req.value("state", ""), &state)) { fail("the state is not base64", req); continue; }
-            if (!plugin->load_state(state)) { fail("the plugin did not accept the state", req); continue; }
-            reply({{"ok", true}}, req);
-        } else {
-            fail("unknown command: " + cmd, req);
-        }
-    }
-    // Exit without unloading the plugin's code: destructors run for the plugin object, then the process ends.
-    if (plugin) detach(*plugin, live);
-    plugin.reset();
+        if (!buf.empty()) ui::post([buf] { handle(buf); });
+#else
+        std::string line;
+        while (std::getline(std::cin, line)) ui::post([line] { handle(line); });
+#endif
+        ui::post([] { finish(); });
+    }).detach();
+    ui::run();
     std::fflush(g_proto);
     return 0;
 }

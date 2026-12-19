@@ -1,15 +1,18 @@
 // Hosting one CLAP plugin: the entry, its factory, the plugin, state and processing.
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <clap/clap.h>
 
 #include "module.h"
 #include "plugin.h"
+#include "ui.h"
 
 namespace hotload {
 
@@ -83,13 +86,25 @@ public:
         host_.vendor = "juce-hotload";
         host_.url = "https://github.com/seethroughlab/juce-hotload";
         host_.version = "0.0.1";
-        host_.get_extension = [](const clap_host*, const char*) -> const void* { return nullptr; };
+        host_.get_extension = [](const clap_host*, const char* id) -> const void* {
+            if (std::strcmp(id, CLAP_EXT_GUI) == 0) return &kHostGui;
+            if (std::strcmp(id, CLAP_EXT_THREAD_CHECK) == 0) return &kThreadCheck;
+            return nullptr;
+        };
         host_.request_restart = [](const clap_host*) {};
         host_.request_process = [](const clap_host*) {};
-        host_.request_callback = [](const clap_host*) {};
+        // on_main_thread, from the helper's message loop; never after the plugin is gone.
+        host_.request_callback = [](const clap_host* h) {
+            auto* self = static_cast<ClapPlugin*>(h->host_data);
+            ui::post([self, alive = self->alive_] {
+                if (alive->load() && self->plugin_) self->plugin_->on_main_thread(self->plugin_);
+            });
+        };
     }
 
     ~ClapPlugin() override {
+        editor_destroy();
+        alive_->store(false);
         deactivate();
         if (plugin_) plugin_->destroy(plugin_);
         if (entry_) entry_->deinit();
@@ -135,6 +150,7 @@ public:
             return fail("the plugin failed to initialize");
         }
         state_ = static_cast<const clap_plugin_state*>(plugin_->get_extension(plugin_, CLAP_EXT_STATE));
+        gui_ = static_cast<const clap_plugin_gui*>(plugin_->get_extension(plugin_, CLAP_EXT_GUI));
         if (auto* params = static_cast<const clap_plugin_params*>(plugin_->get_extension(plugin_, CLAP_EXT_PARAMS)))
             info_.params = static_cast<int>(params->count(plugin_));
         if (auto* ports = static_cast<const clap_plugin_audio_ports*>(
@@ -228,7 +244,123 @@ public:
         return state_->load(plugin_, &s.s);
     }
 
+    // --- the editor (embedded in the host's window, never floating) ---
+
+#if defined(__APPLE__)
+    static constexpr const char* kApi = CLAP_WINDOW_API_COCOA;
+#elif defined(_WIN32)
+    static constexpr const char* kApi = CLAP_WINDOW_API_WIN32;
+#else
+    static constexpr const char* kApi = CLAP_WINDOW_API_X11;
+#endif
+
+    bool has_editor() override { return gui_ != nullptr; }
+
+    bool editor_create(EditorListener* listener, double scale, int* w, int* h, bool* resizable,
+                       std::string* error) override {
+        auto fail = [&](const std::string& e) {
+            editor_destroy();
+            if (error) *error = e;
+            return false;
+        };
+        editor_destroy();
+        if (!gui_) return fail("the plugin has no editor");
+        if (!gui_->is_api_supported(plugin_, kApi, false))
+            return fail(std::string("the plugin's editor cannot be embedded in a ") + kApi + " window");
+        if (!gui_->create(plugin_, kApi, false)) return fail("the plugin did not create its editor");
+        gui_created_ = true;
+        listener_ = listener;
+#if defined(_WIN32)
+        gui_->set_scale(plugin_, scale);   // macOS sizes are in points: the scale is not the host's to set
+#else
+        (void)scale;
+#endif
+        uint32_t uw = 0, uh = 0;
+        if (gui_->get_size(plugin_, &uw, &uh) && uw > 0 && uh > 0) {
+            *w = static_cast<int>(uw);
+            *h = static_cast<int>(uh);
+        } else {
+            *w = 400;
+            *h = 300;
+        }
+        *resizable = gui_->can_resize(plugin_);
+        return true;
+    }
+
+    bool editor_attach(void* parent, std::string* error) override {
+        if (!gui_created_) return false;
+        clap_window win{};
+        win.api = kApi;
+        win.ptr = parent;
+        if (!gui_->set_parent(plugin_, &win)) {
+            if (error) *error = "the plugin's editor would not open in the window";
+            return false;
+        }
+        gui_->show(plugin_);
+        return true;
+    }
+
+    void editor_constrain(int* w, int* h) override {
+        if (!gui_created_) return;
+        uint32_t uw = static_cast<uint32_t>(std::max(*w, 1)), uh = static_cast<uint32_t>(std::max(*h, 1));
+        if (gui_->adjust_size(plugin_, &uw, &uh)) {
+            *w = static_cast<int>(uw);
+            *h = static_cast<int>(uh);
+        }
+    }
+
+    void editor_set_size(int w, int h) override {
+        if (gui_created_)
+            gui_->set_size(plugin_, static_cast<uint32_t>(std::max(w, 1)), static_cast<uint32_t>(std::max(h, 1)));
+    }
+
+    bool editor_set_scale(double scale, int* w, int* h) override {
+        if (!gui_created_ || !gui_->set_scale(plugin_, scale)) return false;
+        uint32_t uw = 0, uh = 0;
+        if (!gui_->get_size(plugin_, &uw, &uh)) return false;
+        *w = static_cast<int>(uw);
+        *h = static_cast<int>(uh);
+        return true;
+    }
+
+    void editor_destroy() override {
+        if (gui_created_) {
+            gui_->hide(plugin_);
+            gui_->destroy(plugin_);
+        }
+        gui_created_ = false;
+        listener_ = nullptr;
+    }
+
 private:
+    static ClapPlugin* of(const clap_host* h) { return static_cast<ClapPlugin*>(h->host_data); }
+
+    // The host's extensions, on the main thread (thread_check excepted).
+    static void gui_hints_changed(const clap_host* h) {
+        auto* self = of(h);
+        if (self->listener_ && self->gui_created_)
+            self->listener_->editor_resizable_changed(self->gui_->can_resize(self->plugin_));
+    }
+    static bool gui_request_resize(const clap_host* h, uint32_t w, uint32_t hh) {
+        auto* self = of(h);
+        return self->listener_ && self->listener_->editor_wants_size(static_cast<int>(w), static_cast<int>(hh));
+    }
+    static bool gui_request_show(const clap_host* h) { return of(h)->listener_ != nullptr; }   // shown already
+    static bool gui_request_hide(const clap_host*) { return false; }
+    static void gui_closed(const clap_host* h, bool) {
+        auto* self = of(h);
+        if (self->listener_) self->listener_->editor_closed();
+    }
+    static bool is_main_thread(const clap_host* h) { return std::this_thread::get_id() == of(h)->main_thread_; }
+    static bool is_audio_thread(const clap_host* h) { return std::this_thread::get_id() != of(h)->main_thread_; }
+    static const clap_host_gui kHostGui;
+    static const clap_host_thread_check kThreadCheck;
+
+    std::thread::id main_thread_ = std::this_thread::get_id();   // made on the helper's main thread
+    std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
+    const clap_plugin_gui* gui_ = nullptr;
+    bool gui_created_ = false;
+    EditorListener* listener_ = nullptr;
     Module module_;
     clap_host host_{};
     const clap_plugin_entry* entry_ = nullptr;
@@ -240,6 +372,11 @@ private:
     OutEvents out_events_;
     PluginInfo info_;
 };
+
+const clap_host_gui ClapPlugin::kHostGui = {&ClapPlugin::gui_hints_changed, &ClapPlugin::gui_request_resize,
+                                             &ClapPlugin::gui_request_show, &ClapPlugin::gui_request_hide,
+                                             &ClapPlugin::gui_closed};
+const clap_host_thread_check ClapPlugin::kThreadCheck = {&ClapPlugin::is_main_thread, &ClapPlugin::is_audio_thread};
 
 }   // namespace
 

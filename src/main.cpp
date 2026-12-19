@@ -6,7 +6,9 @@
 //   juce-hotload play    [project-or-build-dir | plugin.vst3 | plugin.clap] [--plugin NAME] [--format vst3|clap]
 //                           [--config NAME] [--pattern NAME] [--input SOURCE] [--tempo BPM] [--block FRAMES]
 //                           [--rate HZ] [--seconds N] [--settle MS] [--null-device] [--json]
-//       plays the plugin, and swaps in each new build as it lands
+//                           [--then EFFECT.vst3|EFFECT.clap]... [--no-window]
+//       plays the plugin (through the effects, if any), and swaps in each new build as it lands; commands typed
+//       while it plays (one per line: chain, add, remove, bypass, move, open, w, help, quit) change the effects
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -18,17 +20,28 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 
+#ifdef _WIN32
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
 #include "copies.h"
 #include "discovery.h"
 #include "helper_process.h"
+#include "installed.h"
 #include "ipc.h"
 #include "live.h"
+#include "memory.h"
 #include "pattern.h"
 #include "session.h"
 #include "watch.h"
@@ -56,6 +69,8 @@ struct Options {
     int rate = 48000;
     double seconds = 0;    // 0: until Ctrl-C
     bool null_device = false;
+    bool windows = true;
+    std::vector<std::string> effects;   // --then, in order
 };
 
 void usage() {
@@ -66,10 +81,11 @@ void usage() {
                  "  juce-hotload play    [project-or-build-dir | plugin.vst3 | plugin.clap] [--plugin NAME]\n"
                  "                          [--format vst3|clap] [--config NAME] [--pattern NAME] [--input SOURCE]\n"
                  "                          [--tempo BPM] [--block FRAMES] [--rate HZ] [--seconds N] [--settle MS]\n"
-                 "                          [--null-device] [--json]\n"
-                 "    plays the plugin, and swaps in each new build as it lands\n"
+                 "                          [--null-device] [--json] [--then EFFECT.vst3|EFFECT.clap]... [--no-window]\n"
+                 "    plays the plugin (through the effects), and swaps in each new build as it lands\n"
                  "    patterns: " << pattern_names() << "\n"
-                 "    inputs (for effects): silence, sine, noise, pulse\n";
+                 "    inputs (for effects): silence, sine, noise, pulse\n"
+                 "    while it plays, type help and Enter for the commands that change the effects\n";
 }
 
 bool parse(int argc, char** argv, Options* o) {
@@ -97,6 +113,8 @@ bool parse(int argc, char** argv, Options* o) {
         else if (a == "--rate") { if (!next(&v)) return false; o->rate = std::clamp(std::atoi(v.c_str()), 8000, 384000); }
         else if (a == "--seconds") { if (!next(&v)) return false; o->seconds = std::max(0.0, std::atof(v.c_str())); }
         else if (a == "--null-device") o->null_device = true;
+        else if (a == "--no-window") o->windows = false;
+        else if (a == "--then") { if (!next(&v)) return false; o->effects.push_back(v); }
         else if (a == "--plugin") { if (!next(&o->plugin)) return false; }
         else if (a == "--format") { if (!next(&o->format)) return false; }
         else if (!a.empty() && a[0] == '-') return false;
@@ -386,15 +404,173 @@ int cmd_play(const Options& o) {
         return 64;
     }
 
+    SessionOptions so;
+    so.windows = o.windows;
+    for (const auto& e : o.effects) so.effects.push_back(from_utf8(e));
+    so.restore_chain = o.effects.empty();
+    so.memory = memory_file(o.dir);
+    so.played = utf8(fs::absolute(o.dir));
+
     BuildCopies copies;
     std::unique_ptr<Session> session;
     std::signal(SIGINT, on_interrupt);
 
+    auto tell = [&](const std::vector<Notice>& notices) {
+        for (const auto& n : notices)
+            if (o.as_json || !n.text.empty()) say(o, n.event, n.text);
+    };
+
+    // Commands typed while it plays, one per line, read on a thread of their own and run in the main loop.
+    // (Never destroyed: the thread may still be reading when the program ends.)
+    static auto& lines_mutex = *new std::mutex;
+    static auto& lines = *new std::vector<std::string>;
+    std::thread([] {
+        const auto push = [](std::string line) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            std::lock_guard<std::mutex> lock(lines_mutex);
+            lines.push_back(std::move(line));
+        };
+#ifdef _WIN32
+        // Not through the C runtime: a thread blocked in its read holds stdin's lock, and exit waits for it.
+        const HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+        char chunk[256];
+        DWORD n = 0;
+        std::string line;
+        while (in && in != INVALID_HANDLE_VALUE && ReadFile(in, chunk, sizeof chunk, &n, nullptr) && n > 0)
+            for (DWORD i = 0; i < n; ++i) {
+                if (chunk[i] != '\n') {
+                    line += chunk[i];
+                    continue;
+                }
+                push(std::move(line));
+                line.clear();
+            }
+#else
+        std::string line;
+        while (std::getline(std::cin, line)) push(line);
+#endif
+    }).detach();
+    bool quit = false;
+
+    auto command_error = [&](const std::string& line, const std::string& error, const json& matches = nullptr) {
+        json ev = {{"event", "command_error"}, {"command", line}, {"error", error}};
+        std::string text = error + ".";
+        if (matches.is_array()) {
+            ev["matches"] = matches;
+            for (const auto& m : matches) text += "\n  " + m.get<std::string>();
+        }
+        say(o, ev, text);
+    };
+    // One command: chain, add [POS] NAME, remove N, bypass N, move N M, open N, w, help, quit.
+    auto run_command = [&](const std::string& line) {
+        std::istringstream words(line);
+        std::string cmd;
+        if (!(words >> cmd)) return;
+        std::transform(cmd.begin(), cmd.end(), cmd.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        std::vector<std::string> args;
+        for (std::string w; words >> w;) args.push_back(w);
+        // A number from 1, as typed; 0 when it is not one.
+        const auto number = [](const std::string& a) {
+            char* end = nullptr;
+            const long v = std::strtol(a.c_str(), &end, 10);
+            return end && *end == 0 && v > 0 && v < 1000 ? static_cast<std::size_t>(v) : std::size_t(0);
+        };
+        if (cmd == "quit" || cmd == "q" || cmd == "exit") {
+            quit = true;
+            return;
+        }
+        if (cmd == "help" || cmd == "?") {
+            const std::vector<std::string> help = {
+                "chain             the effects, in order",
+                "add NAME          an installed effect (part of its name, or its full path) at the end",
+                "add POS NAME      the same, as effect POS",
+                "remove N          effect N out of the chain",
+                "bypass N          effect N off, or on again",
+                "move N M          effect N to place M",
+                "open N            effect N's window",
+                "w                 every window that is closed",
+                "quit (or q)       stop playing",
+            };
+            std::string text = "Commands (type one and Enter):";
+            for (const auto& h : help) text += "\n  " + h;
+            say(o, {{"event", "help"}, {"commands", help}}, text);
+            return;
+        }
+        if (!session) return command_error(line, "nothing is playing yet");
+        std::string error;
+        if (cmd[0] == 'w' && args.empty()) {
+            if (!o.windows) return command_error(line, "the windows are off (--no-window)");
+            session->open_windows();
+        } else if (cmd == "chain") {
+            const json ev = session->chain_json();
+            std::string text = ev["effects"].empty() ? "No effects; add one with: add NAME" : "Effects:";
+            for (const auto& e : ev["effects"]) {
+                char row[64];
+                std::snprintf(row, sizeof row, "  %zu  ", e["index"].get<std::size_t>());
+                char load[32];
+                std::snprintf(load, sizeof load, "%.0f%%", e["load"].get<double>() * 100.0);
+                text += "\n" + std::string(row) + e["name"].get<std::string>() + " (" +
+                        e["format"].get<std::string>() + ")  " +
+                        (e["failed"].get<bool>() ? "bypassed (it crashed or hung)"
+                                                 : e["bypassed"].get<bool>() ? "bypassed" : "on") +
+                        ", window " + (e["window_open"].get<bool>() ? "open" : "closed") + ", " + load +
+                        " of a block at most";
+            }
+            say(o, ev, text);
+        } else if (cmd == "add") {
+            // The name is the rest of the line, spaces and all; a number first is the place.
+            std::string rest = line.substr(line.find_first_not_of(" \t"));
+            rest = rest.substr(std::min(rest.size(), rest.find_first_of(" \t")));
+            std::size_t at = session->effects().size();
+            if (args.size() > 1 && number(args[0])) {
+                at = std::min(number(args[0]) - 1, at);
+                rest = rest.substr(rest.find(args[0]) + args[0].size());
+            }
+            const auto first = rest.find_first_not_of(" \t"), last = rest.find_last_not_of(" \t");
+            std::string name = first == std::string::npos ? std::string() : rest.substr(first, last - first + 1);
+            if (name.size() > 1 && (name.front() == '"' || name.front() == '\'') && name.back() == name.front())
+                name = name.substr(1, name.size() - 2);
+            if (name.empty()) return command_error(line, "add what? Type add and part of an effect's name");
+            const auto found = find_installed(name);
+            if (found.empty()) {
+                std::string where;
+                for (const auto& f : plugin_folders()) where += (where.empty() ? "" : ", ") + utf8(f);
+                return command_error(line, "No installed effect matches \"" + name + "\" (looked in " + where + ")");
+            }
+            if (found.size() > 1) {
+                json matches = json::array();
+                for (const auto& f : found) matches.push_back(utf8(f));
+                return command_error(
+                    line, "Several effects match \"" + name + "\"; add one by a longer name or its path", matches);
+            }
+            if (!session->add_effect(found[0], at, &error))
+                return command_error(line, "Could not add " + utf8(found[0].filename()) + ": " + error);
+        } else if (cmd == "remove" || cmd == "bypass" || cmd == "open") {
+            const std::size_t n = args.size() == 1 ? number(args[0]) : 0;
+            if (!n) return command_error(line, "Which effect? Type " + cmd + " and its number (chain lists them)");
+            if (cmd == "open" && !o.windows) return command_error(line, "the windows are off (--no-window)");
+            const bool ok = cmd == "remove"   ? session->remove_effect(n - 1, &error)
+                            : cmd == "bypass" ? session->toggle_bypass(n - 1, &error)
+                                              : session->open_effect(n - 1, &error);
+            if (!ok) return command_error(line, error);
+        } else if (cmd == "move") {
+            const std::size_t from = args.size() == 2 ? number(args[0]) : 0;
+            const std::size_t to = args.size() == 2 ? number(args[1]) : 0;
+            if (!from || !to) return command_error(line, "Type move, the effect's number and its new place");
+            if (!session->move_effect(from - 1, to - 1, &error)) return command_error(line, error);
+        } else {
+            return command_error(line, "No command " + cmd + "; type help for the commands");
+        }
+        tell(session->take_notices());
+    };
+
     // Starts the session on its first build; the pattern and input default by what the plugin is.
     auto begin = [&](const Followed& f) -> bool {
-        session = std::make_unique<Session>(lo, &copies);
+        session = std::make_unique<Session>(lo, &copies, so);
         const LoadReport rep = session->start(f.bundle);
+        const auto notices = session->take_notices();
         if (!rep.ok) {
+            tell(notices);
             say(o, {{"event", "failed"}, {"build", utf8(f.bundle)}, {"error", rep.error}},
                 "Could not play " + f.label + ": " + rep.error);
             session.reset();
@@ -404,6 +580,7 @@ int cmd_play(const Options& o) {
         say(o, {{"event", "playing"}, {"build", utf8(f.bundle)}, {"info", rep.info}, {"seconds", rep.seconds}},
             "Playing " + f.label + ": " + describe(rep) + (instrument ? ", pattern " : ", input ") +
                 (instrument ? session->options().pattern.name : source_name(session->options().source)) + ".");
+        tell(notices);
         return true;
     };
 
@@ -424,7 +601,7 @@ int cmd_play(const Options& o) {
     auto last_answer = std::chrono::steady_clock::now();
     std::uint64_t last_current = 0;
     LiveStats s;
-    while (!g_interrupted) {
+    while (!g_interrupted && !quit) {
         std::this_thread::sleep_for(std::chrono::milliseconds(o.interval_ms < 250 ? o.interval_ms : 250));
         const auto now = std::chrono::steady_clock::now();
         const double t = std::chrono::duration<double>(now - start).count();
@@ -439,6 +616,7 @@ int cmd_play(const Options& o) {
                 continue;
             }
             const LoadReport rep = session->reload(f.bundle);
+            const auto notices = session->take_notices();
             if (rep.ok) {
                 ++reloads;
                 hung = false;
@@ -446,19 +624,29 @@ int cmd_play(const Options& o) {
                 say(o, {{"event", "reloaded"}, {"build", utf8(f.bundle)}, {"info", rep.info}, {"state", rep.state},
                         {"state_bytes", rep.state_bytes}, {"seconds", rep.seconds}},
                     "Reloaded " + f.label + ": " + describe(rep) + ".");
+                tell(notices);
             } else {
+                tell(notices);
                 ++failed_reloads;
                 say(o, {{"event", "reload_failed"}, {"build", utf8(f.bundle)}, {"error", rep.error}},
                     "The new build of " + f.label + " did not load (" + rep.error + "); the last one keeps playing.");
             }
         }
+        std::vector<std::string> typed;
+        {
+            std::lock_guard<std::mutex> lock(lines_mutex);
+            typed.swap(lines);
+        }
+        for (const auto& line : typed)
+            if (!quit) run_command(line);
+        if (quit) break;
         if (!session) {
             if (o.seconds > 0 && t >= o.seconds) break;
             continue;
         }
 
-        const std::string note = session->tick();
-        if (!note.empty()) say(o, {{"event", "crashed"}}, note);
+        session->tick();
+        tell(session->take_notices());
 
         const LiveStats now_stats = session->host().take_stats();
         peak = std::max(peak, now_stats.peak);
@@ -499,11 +687,19 @@ int cmd_play(const Options& o) {
         if (o.seconds > 0 && t >= o.seconds) break;
     }
     const bool crashed = session && session->current() && session->current()->crashed;
-    if (session) session->stop();
+    json effects = json::array();
+    if (session)
+        for (const auto& e : session->effects())
+            effects.push_back(
+                {{"name", e.name}, {"loaded", e.run != nullptr}, {"bypassed", e.bypassed || e.failed}});
+    if (session) {
+        session->stop();
+        tell(session->take_notices());
+    }
     if (o.as_json)
         std::cout << json{{"event", "summary"}, {"blocks", s.blocks}, {"late", s.late}, {"swaps", s.swaps},
                           {"reloads", reloads}, {"failed_reloads", failed_reloads}, {"crashed", crashed},
-                          {"hung", hung}, {"peak", overall_peak}, {"slowest", overall_worst}}
+                          {"hung", hung}, {"peak", overall_peak}, {"slowest", overall_worst}, {"effects", effects}}
                          .dump()
                   << std::endl;
     if (!session && !first) return 2;

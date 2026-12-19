@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 #include <nlohmann/json.hpp>
 
 namespace hotload {
@@ -24,6 +25,8 @@ public:
     // Sends a request and waits for its reply (matched by id). Empty when the helper died or did not answer in time.
     std::optional<nlohmann::json> call(nlohmann::json request, int timeout_ms);
     bool running();
+    // Lines the helper sent unasked ({"event":...}, no id), oldest first.
+    std::vector<nlohmann::json> take_events();
     // Asks it to quit, waits a moment, then kills it.
     void stop();
 
@@ -34,6 +37,7 @@ private:
     std::mutex mu_;
     std::condition_variable cv_;
     std::deque<nlohmann::json> replies_;
+    std::vector<nlohmann::json> events_;
     bool eof_ = false;
     std::thread reader_;
     int next_id_ = 1;

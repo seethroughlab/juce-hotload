@@ -13,6 +13,13 @@ import time
 
 APP, SYNTH, SYNTH2 = sys.argv[1], sys.argv[2], sys.argv[3]
 failures = 0
+# What play remembers goes to a folder of the test's own.
+os.environ["JUCE_HOTLOAD_STATE_DIR"] = tempfile.mkdtemp(prefix="jhl-memory-")
+
+
+# Late blocks allowed where none should be: 0, unless the machine is a shared one that stalls now and then
+# (CI sets JUCE_HOTLOAD_LATE_OK; a GitHub Mac runner has taken 140 ms over one 3 ms block).
+LATE_OK = int(os.environ.get("JUCE_HOTLOAD_LATE_OK", "0"))
 
 
 def check(name, ok, detail=""):
@@ -97,7 +104,7 @@ if reloads:
     check("it is the new build", reloads[0]["info"].get("version") == "2.0.0", str(reloads[0].get("info")))
     check("its state was carried over", reloads[0].get("state") == "carried", str(reloads[0].get("state")))
 stats = [x for x in ev if x.get("event") == "stats"]
-check("no late blocks across the reload", r.get("late", 1) == 0, str(r))
+check("no late blocks across the reload", r.get("late", 1) <= LATE_OK, str(r))
 check("no silent second", len(stats) >= 4 and all(x.get("peak", 0) > 0.1 for x in stats),
       str([round(x.get("peak", 0), 3) for x in stats]))
 # A chord of three voices peaks near 3 x gain: 1.5 with version 1's state, 0.6 if version 2 started fresh.

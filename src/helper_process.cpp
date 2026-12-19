@@ -137,6 +137,10 @@ void HelperProcess::read_loop() {
             json j = json::parse(line, nullptr, false);
             if (j.is_discarded()) continue;
             std::lock_guard<std::mutex> lock(mu_);
+            if (j.is_object() && j.contains("event") && !j.contains("id")) {
+                events_.push_back(std::move(j));
+                continue;
+            }
             replies_.push_back(std::move(j));
             cv_.notify_all();
         }
@@ -173,6 +177,13 @@ std::optional<json> HelperProcess::call(json request, int timeout_ms) {
         if (eof_) return std::nullopt;
         if (cv_.wait_until(lock, deadline) == std::cv_status::timeout) return std::nullopt;
     }
+}
+
+std::vector<json> HelperProcess::take_events() {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::vector<json> out;
+    out.swap(events_);
+    return out;
 }
 
 bool HelperProcess::running() {
