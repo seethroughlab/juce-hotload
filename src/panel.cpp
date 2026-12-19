@@ -94,8 +94,11 @@ std::string Panel::url() const { return "http://127.0.0.1:" + std::to_string(imp
 
 bool Panel::open(bool window) {
 #ifdef __APPLE__
-    const std::filesystem::path exe = helper_path().parent_path() / "juce-hotload-window";
+    // The window program beside this one (a build folder), or, inside juce-hotload.app (Contents/Helpers), the app's
+    // own program, which is the same window when given a URL.
     std::error_code ec;
+    std::filesystem::path exe = program_folder() / "juce-hotload-window";
+    if (!std::filesystem::exists(exe, ec)) exe = program_folder() / ".." / "MacOS" / "juce-hotload";
     if (window && std::filesystem::exists(exe, ec)) {
         pid_t& pid = impl_->window;
         if (pid > 0 && waitpid(pid, nullptr, WNOHANG) == 0) {
