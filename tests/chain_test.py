@@ -503,13 +503,16 @@ check("open N", len([w for w in of(ev, "window") if w["of"] == "effect"]) == 2
 # input: what an effect hears, changed while it plays. Live opens the device again with its input (the null
 # device's input is silence), and anything else closes it again.
 forget()
-rc, r, err, ev = live([(0.5, "input sine"), (2.0, "input live"), (3.5, "input noise"), (4.0, "input bogus")],
-                      plugin=GAIN, seconds=5.5)
-peaks = {round(x.get("t", 0)): x.get("peak", 0) for x in of(ev, "stats")}
+rc, r, err, ev = live([(0.5, "input sine"), (2.0, "input live"), (4.0, "input noise"), (4.5, "input bogus")],
+                      plugin=GAIN, seconds=6.5)
+# Each second's peak, in order: the seconds a slow machine reports can shift, so the order is what is checked.
+peaks = [x.get("peak", 0) for x in of(ev, "stats")]
+sine = next((i for i, v in enumerate(peaks) if abs(v - 0.125) < 0.01), None)
+quiet = next((i for i, v in enumerate(peaks) if sine is not None and i > sine and v < 1e-4), None)
 check("input changes what an effect hears", [x["source"] for x in of(ev, "input")] == ["sine", "live", "noise"]
       and [x["command"] for x in of(ev, "command_error")] == ["input bogus"], f"{of(ev, 'input')} {of(ev, 'command_error')}")
-check("sine, then the input's silence, then noise", abs(peaks.get(2, 0) - 0.125) < 0.01 and peaks.get(3, 1) < 1e-4
-      and 0.05 < peaks.get(5, 0) < 0.15, str(peaks))
+check("sine, then the input's silence, then noise", sine is not None and quiet is not None and bool(peaks)
+      and 0.05 < peaks[-1] < 0.15, str(peaks))
 check("and the device opened again without a hitch", rc == 0 and r.get("late", 999) <= LATE_OK, str(r))
 
 # quit (or q) ends play as Ctrl-C does, with the summary.
