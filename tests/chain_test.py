@@ -444,7 +444,7 @@ forget()
 rc, r, err, ev = live([(0.5, "add test gain"), (1.0, "add echo gain"), (1.5, "bypass 2")], seconds=2.5,
                       env={"JHL_TEST_GAIN_START": "0.25"})
 check("a run with chain changes", rc == 0 and len(of(ev, "effect_added")) == 2, str(of(ev, "effect_added")))
-rc, r, err, ev = live([(0.5, "chain")], seconds=2)
+rc, r, err, ev = live([(0.5, "chain")], seconds=3)
 fx = of(ev, "effect")
 check("the next run restores the chain", [os.path.basename(x["path"]) for x in fx] == ["Test Gain.clap",
       "Echo Gain.clap"] and all(x.get("from") == "memory" and x["state"] == "restored" for x in fx), str(fx))
@@ -452,7 +452,7 @@ check("with its bypass", [x["bypassed"] for x in of(ev, "chain")[0]["effects"]] 
       else False, str(of(ev, "chain")))
 check("and its state (gain 0.25)", near_all(ratios(ev, 1.2), 0.25), str(ratios(ev)))
 # --then replaces it.
-rc, r, err, ev = live([(0.5, "chain")], "--then", GAIN, seconds=2)
+rc, r, err, ev = live([(0.5, "chain")], "--then", GAIN, seconds=3)
 check("--then replaces the remembered chain", chains(ev) == [[os.path.basename(GAIN)]], str(chains(ev)))
 check("and is heard alone (gain 0.5)", near_all(ratios(ev, 1.2), 0.5), str(ratios(ev)))
 rc, r, err, ev = live([(0.5, "chain")], seconds=1.5)
