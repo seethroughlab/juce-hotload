@@ -136,7 +136,7 @@ if(APPLE)
     add_executable(juce-hotload-window window/main.mm)
     set_target_properties(juce-hotload-window PROPERTIES LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/window/Info.plist)
     target_compile_options(juce-hotload-window PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
-    target_link_libraries(juce-hotload-window PRIVATE "-framework Cocoa" "-framework WebKit"
+    target_link_libraries(juce-hotload-window PRIVATE hotload_gui "-framework Cocoa" "-framework WebKit" "-framework UniformTypeIdentifiers"
         "-Wl,-sectcreate,__TEXT,__info_plist,${CMAKE_CURRENT_SOURCE_DIR}/window/Info.plist")
     add_dependencies(juce-hotload juce-hotload-window)
 
@@ -147,7 +147,7 @@ if(APPLE)
     set_target_properties(juce-hotload-app PROPERTIES OUTPUT_NAME juce-hotload
         MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/window/App.plist.in)
     target_compile_options(juce-hotload-app PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
-    target_link_libraries(juce-hotload-app PRIVATE "-framework Cocoa" "-framework WebKit")
+    target_link_libraries(juce-hotload-app PRIVATE hotload_gui "-framework Cocoa" "-framework WebKit" "-framework UniformTypeIdentifiers")
     set(app $<TARGET_BUNDLE_DIR:juce-hotload-app>)
     add_custom_target(juce-hotload-bundle ALL
         COMMAND ${CMAKE_COMMAND} -E make_directory ${app}/Contents/Helpers

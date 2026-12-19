@@ -14,6 +14,7 @@
 
 namespace hotload::ui {
 using namespace stl::gui;
+using stl::gui::Rect;   // not the Mac's old QuickDraw Rect, which Cocoa brings in
 
 struct ListRow {
     std::string icon;     // a glyph before the name ("▶", "♪"), or empty

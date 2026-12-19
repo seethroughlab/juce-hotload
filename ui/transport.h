@@ -13,6 +13,7 @@
 
 namespace hotload::ui {
 using namespace stl::gui;
+using stl::gui::Rect;   // not the Mac's old QuickDraw Rect, which Cocoa brings in
 
 // Lays items out in a row: take(w) gives the next item's Rect, `gap` after each; take_right(w) from the right end.
 struct RowPacker {

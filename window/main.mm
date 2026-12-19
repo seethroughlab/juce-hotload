@@ -1,4 +1,5 @@
-// juce-hotload's window on macOS, shown with the system's web view. One program, used in two ways:
+// juce-hotload's window on macOS. The controls are drawn natively (ui/panel.h, polling the engine's /state as the web
+// page does); the start page, what to play, is still shown with the system's web view. One program, used in two ways:
 //
 // - juce-hotload.app, started with nothing: asks what to play (a plugin project or a built plugin), then runs the
 //   engine, `juce-hotload play --json --attached`, from Contents/Helpers and shows its controls. The engine is a
@@ -7,13 +8,19 @@
 //   the process that started it does.
 //
 // Closing the window leaves the sound playing; Quit (Cmd-Q) ends the session too. SIGUSR1 brings the window to the
-// front. For checks: $JUCE_HOTLOAD_WINDOW_SNAPSHOT=<png> writes what the window shows every second (the end of the
-// page with $JUCE_HOTLOAD_WINDOW_SCROLL set) and never takes the keyboard; $JUCE_HOTLOAD_APP_ARGS are more arguments
-// for the engine.
+// front. For checks: $JUCE_HOTLOAD_WINDOW_SNAPSHOT=<png> writes what the window shows every second and never takes
+// the keyboard; $JUCE_HOTLOAD_APP_ARGS are more arguments for the engine.
 #import <Cocoa/Cocoa.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <WebKit/WebKit.h>
 
+#include "gui/mac/view.h"
+#include "ui/panel.h"
+#include "ui/theme.h"
+
 #include <csignal>
+#include <memory>
+#include <string>
 #include <cstdlib>
 #include <string_view>
 #include <unistd.h>
@@ -35,8 +42,36 @@ for(const p of D.choices)$('choices').append(row(p,'',{path:D.path,plugin:p}));
 if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$('list').append(row(r.name,r.where,{path:r.path}))}
 }</script></body></html>)PAGE";
 
+
+// The controls' view: the panel drawn by the GUI base, a search field over it, and MIDI files dropped on it.
+@interface PanelView : STLGuiView
+@property(copy) void (^dropped)(NSArray<NSURL*>*);
+@end
+@implementation PanelView
+- (void)mouseDown:(NSEvent*)e {
+    [self.window makeFirstResponder:self];   // Space plays and pauses
+    [super mouseDown:e];
+}
+- (NSArray<NSURL*>*)midiIn:(id<NSDraggingInfo>)info {
+    NSArray<NSURL*>* urls = [info.draggingPasteboard readObjectsForClasses:@[NSURL.class]
+                                                                   options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    NSMutableArray* out = [NSMutableArray array];
+    for (NSURL* u in urls)
+        if ([@[@"mid", @"midi"] containsObject:u.pathExtension.lowercaseString]) [out addObject:u];
+    return out;
+}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)info {
+    return [self midiIn:info].count ? NSDragOperationCopy : NSDragOperationNone;
+}
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)info {
+    NSArray* urls = [self midiIn:info];
+    if (urls.count && self.dropped) self.dropped(urls);
+    return urls.count > 0;
+}
+@end
+
 @interface Controls : NSObject <NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, WKUIDelegate,
-                                WKNavigationDelegate, WKScriptMessageHandler>
+                                WKNavigationDelegate, WKScriptMessageHandler, NSTextFieldDelegate>
 @property(strong) NSURL* url;          // where the controls are; nil while the start page is shown
 @property BOOL standalone;             // the app, not a terminal session's window
 @property(strong) NSTask* engine;
@@ -48,10 +83,17 @@ if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$(
 @property(strong) id<NSObject> awake;
 @property(strong) NSWindow* window;
 @property(strong) WKWebView* web;
+@property(strong) PanelView* view;          // the controls, once an engine's are there
+@property(strong) NSTextField* search;
+@property(strong) NSTextField* tempo;       // while the tempo is being typed
+@property(strong) NSURLSession* session;
+@property NSUInteger polls;                 // which controls a poll is for (a new engine starts again)
 @property BOOL hostGone;
 @end
 
-@implementation Controls
+@implementation Controls {
+    std::unique_ptr<hotload::ui::Panel> panel_;
+}
 - (void)applicationDidFinishLaunching:(NSNotification*)note {
     WKWebViewConfiguration* config = [WKWebViewConfiguration new];
     config.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
@@ -76,15 +118,18 @@ if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$(
     self.window.contentView = self.web;
     [self.window center];
     [self.web addObserver:self forKeyPath:@"title" options:NSKeyValueObservingOptionNew context:nil];
-    if (!self.standalone) [self.web loadRequest:[NSURLRequest requestWithURL:self.url]];
+    if (!self.standalone) [self showControls];
     else if (self.pending) [self play:self.pending plugin:nil];
     else [self showStart:nil choices:@[]];
     if (const char* png = std::getenv("JUCE_HOTLOAD_WINDOW_SNAPSHOT")) {
         [self.window orderFrontRegardless];   // a hidden one is not drawn
         NSString* file = @(png);
-        const bool bottom = std::getenv("JUCE_HOTLOAD_WINDOW_SCROLL") != nullptr;   // the end of the page instead
         [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer*) {
-            if (bottom) [self.web evaluateJavaScript:@"scrollTo(0,document.body.scrollHeight)" completionHandler:nil];
+            if (self.window.contentView == self.view) {
+                [[[self.view imageAtScale:2] representationUsingType:NSBitmapImageFileTypePNG properties:@{}]
+                    writeToFile:file atomically:YES];
+                return;
+            }
             [self.web takeSnapshotWithConfiguration:nil completionHandler:^(NSImage* image, NSError*) {
                 if (!image) return;
                 NSBitmapImageRep* bits = [NSBitmapImageRep imageRepWithData:image.TIFFRepresentation];
@@ -101,7 +146,7 @@ if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$(
     [NSApp activateIgnoringOtherApps:YES];
 }
 - (void)observeValueForKeyPath:(NSString*)path ofObject:(id)object change:(NSDictionary*)change context:(void*)context {
-    if (self.web.title.length) self.window.title = self.web.title;
+    if (self.web.title.length && self.window.contentView == self.web) self.window.title = self.web.title;
 }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication*)app { return !self.standalone; }
 - (BOOL)applicationShouldHandleReopen:(NSApplication*)app hasVisibleWindows:(BOOL)visible {
@@ -147,6 +192,8 @@ if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$(
 }
 - (void)page:(NSDictionary*)data {
     self.url = nil;
+    ++self.polls;   // no more polling of the controls that were shown
+    self.window.contentView = self.web;
     NSData* json = [NSJSONSerialization dataWithJSONObject:data options:0 error:nil];
     NSString* text = [[[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding]
         stringByReplacingOccurrencesOfString:@"<" withString:@"\\u003c"];
@@ -268,7 +315,7 @@ if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$(
     NSString* kind = event[@"event"];
     if ([kind isEqual:@"panel"]) {
         self.url = [NSURL URLWithString:event[@"url"]];
-        [self.web loadRequest:[NSURLRequest requestWithURL:self.url]];
+        [self showControls];
     } else if ([kind isEqual:@"choose"]) {
         [self showStart:nil choices:event[@"plugins"]];
         self.errors = nil;   // not a failure
@@ -290,6 +337,221 @@ if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$(
     if (!why.length) why = [NSString stringWithFormat:@"%@ stopped playing.", self.playing.lastPathComponent];
     [self showStart:why choices:@[]];
 }
+
+// ---- The controls: drawn natively, from the engine's /state --------------------------------------------------------
+
+- (NSMutableURLRequest*)request:(NSString*)path body:(NSData*)body {
+    NSMutableURLRequest* q = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:path relativeToURL:self.url]];
+    q.timeoutInterval = 2;
+    if (body) {
+        q.HTTPMethod = @"POST";
+        q.HTTPBody = body;
+        [q setValue:@"1" forHTTPHeaderField:@"X-Hotload"];   // the engine takes posts only with this
+    }
+    return q;
+}
+- (void)post:(NSString*)path text:(const std::string&)text {
+    if (!self.url) return;
+    NSData* body = [NSData dataWithBytes:text.data() length:text.size()];
+    [[self.session dataTaskWithRequest:[self request:path body:body]] resume];
+}
+- (void)showControls {
+    if (!self.session) {
+        NSURLSessionConfiguration* c = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+        c.HTTPMaximumConnectionsPerHost = 4;
+        self.session = [NSURLSession sessionWithConfiguration:c];
+    }
+    if (!self.view) [self makeView];
+    panel_->set_lost();
+    self.window.contentView = self.view;
+    [self.window makeFirstResponder:self.view];
+    [self poll:++self.polls];
+}
+- (void)makeView {
+    hotload::ui::install_theme();
+    panel_ = std::make_unique<hotload::ui::Panel>();
+    hotload::ui::Panel* p = panel_.get();
+    self.view = [[PanelView alloc] initWithFrame:self.web.frame delegate:p fontSize:15.f];
+    [self.view registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+    __weak Controls* weak = self;
+    self.view.dropped = ^(NSArray<NSURL*>* urls) { [weak sendMidi:urls]; };
+
+    NSTextField* q = [NSTextField new];
+    q.bezeled = NO;
+    q.drawsBackground = NO;
+    q.focusRingType = NSFocusRingTypeNone;
+    q.font = [NSFont systemFontOfSize:13];
+    q.textColor = [NSColor colorWithSRGBRed:0xe6 / 255.0 green:0xe7 / 255.0 blue:0xe9 / 255.0 alpha:1];
+    q.placeholderAttributedString = [[NSAttributedString alloc] initWithString:@"Search patterns and MIDI files"
+        attributes:@{NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0x8f / 255.0 green:0x94 / 255.0 blue:0x9a / 255.0 alpha:1],
+                     NSFontAttributeName: q.font}];
+    q.cell.scrollable = YES;
+    q.delegate = self;
+    [self.view addSubview:q];
+    self.search = q;
+    [self placeSearch];
+
+    p->command = [weak](const std::string& c) { [weak post:@"command" text:c]; };
+    p->play_note = [weak](int key) { [weak post:@"note" text:std::to_string(key)]; };
+    p->add_files = [weak] { [weak chooseMidi]; };
+    p->clear_search = [weak] { weak.search.stringValue = @""; };
+    p->midi_menu = [weak](stl::gui::Rect at) { [weak midiMenuAt:at]; };
+    p->pick_plugin = [weak](bool instrument, stl::gui::Rect at) { [weak pluginMenu:instrument at:at]; };
+    p->edit_tempo = [weak](stl::gui::Rect at, const std::string& now) { [weak editTempoAt:at now:now]; };
+}
+// The search field sits in the well the panel draws for it, which moves down when the bar takes two rows.
+- (void)placeSearch {
+    const stl::gui::Rect r = panel_->search_rect();
+    const NSRect want = NSMakeRect(r.x + 8, r.y + 6, r.w - 16, r.h - 10);
+    if (!NSEqualRects(self.search.frame, want)) self.search.frame = want;
+}
+- (void)controlTextDidChange:(NSNotification*)note {
+    if (note.object == self.search) {
+        panel_->set_search(self.search.stringValue.UTF8String ?: "");
+        [self.view redraw];
+    }
+}
+- (void)controlTextDidEndEditing:(NSNotification*)note {
+    if (note.object != self.tempo) return;
+    NSTextField* t = self.tempo;
+    self.tempo = nil;
+    const double bpm = t.stringValue.doubleValue;
+    if ([note.userInfo[@"NSTextMovement"] integerValue] != NSTextMovementCancel && bpm >= 20 && bpm <= 400)
+        [self post:@"command" text:"tempo " + std::string(t.stringValue.UTF8String)];
+    [t removeFromSuperview];
+    [self.window makeFirstResponder:self.view];
+}
+- (BOOL)control:(NSControl*)c textView:(NSTextView*)tv doCommandBySelector:(SEL)sel {
+    if (c == self.tempo && sel == @selector(cancelOperation:)) {   // Escape: leave the tempo as it was
+        self.tempo.stringValue = @"";
+        [self.window makeFirstResponder:self.view];
+        return YES;
+    }
+    if (c == self.search && sel == @selector(cancelOperation:)) {   // Escape: clear the search
+        self.search.stringValue = @"";
+        panel_->set_search("");
+        [self.view redraw];
+        return YES;
+    }
+    return NO;
+}
+- (void)editTempoAt:(stl::gui::Rect)at now:(const std::string&)now {
+    if (self.tempo) return;
+    NSTextField* t = [NSTextField new];
+    t.frame = NSMakeRect(at.x + at.w - 76, at.y + 5, 70, at.h - 10);
+    t.alignment = NSTextAlignmentRight;
+    t.font = [NSFont monospacedDigitSystemFontOfSize:14 weight:NSFontWeightRegular];
+    t.stringValue = @(now.c_str());
+    t.delegate = self;
+    t.bezeled = NO;
+    t.backgroundColor = [NSColor colorWithSRGBRed:0x15 / 255.0 green:0x16 / 255.0 blue:0x1a / 255.0 alpha:1];
+    t.textColor = NSColor.whiteColor;
+    [self.view addSubview:t];
+    self.tempo = t;
+    [self.window makeFirstResponder:t];
+    [t selectText:nil];
+}
+- (void)poll:(NSUInteger)which {
+    if (which != self.polls || !self.url) return;
+    __weak Controls* weak = self;
+    [[self.session dataTaskWithRequest:[self request:@"state" body:nil]
+                     completionHandler:^(NSData* data, NSURLResponse* r, NSError* error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            Controls* me = weak;
+            if (!me || which != me.polls) return;
+            const NSInteger status = [r isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse*)r).statusCode : 0;
+            const bool changed = !error && status == 200 && data
+                ? me->panel_->set_state(std::string(static_cast<const char*>(data.bytes), data.length))
+                : me->panel_->set_lost();
+            if (changed) {
+                const std::string title = me->panel_->title();
+                me.window.title = @(title.c_str());
+                [me.view redraw];
+                dispatch_async(dispatch_get_main_queue(), ^{ [me placeSearch]; });   // after the draw: the bar's height
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC), dispatch_get_main_queue(),
+                           ^{ [weak poll:which]; });
+        });
+    }] resume];
+}
+- (void)midiMenuAt:(stl::gui::Rect)at {
+    NSMenu* m = [NSMenu new];
+    for (const auto& c : panel_->midi_choices()) {
+        NSMenuItem* item = [m addItemWithTitle:@(c.label.c_str()) action:@selector(menuCommand:) keyEquivalent:@""];
+        item.target = self;
+        item.representedObject = @(c.command.c_str());
+        item.state = c.chosen ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    [m popUpMenuPositioningItem:nil atLocation:NSMakePoint(at.x, at.y + at.h + 2) inView:self.view];
+}
+- (void)menuCommand:(NSMenuItem*)item {
+    [self post:@"command" text:std::string([item.representedObject UTF8String])];
+}
+- (void)pluginMenu:(BOOL)instrument at:(stl::gui::Rect)at {
+    __weak Controls* weak = self;
+    [[self.session dataTaskWithRequest:[self request:@"plugins" body:nil]
+                     completionHandler:^(NSData* data, NSURLResponse*, NSError*) {
+        id list = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            Controls* me = weak;
+            if (!me || ![list isKindOfClass:NSArray.class]) return;
+            NSMenu* m = [NSMenu new];
+            NSMenuItem* head = [m addItemWithTitle:instrument ? @"Play into your effect:" : @"Add an effect:" action:nil keyEquivalent:@""];
+            head.enabled = NO;
+            NSArray* sorted = [list sortedArrayUsingComparator:^(NSDictionary* a, NSDictionary* b) {
+                return [a[@"name"] localizedCaseInsensitiveCompare:b[@"name"]];
+            }];
+            for (NSDictionary* p in sorted) {
+                if (![p isKindOfClass:NSDictionary.class] || ![p[@"path"] isKindOfClass:NSString.class]) continue;
+                NSString* title = [NSString stringWithFormat:@"%@  (%@)", p[@"name"], p[@"format"] ?: @""];
+                NSMenuItem* item = [m addItemWithTitle:title action:@selector(menuCommand:) keyEquivalent:@""];
+                item.target = me;
+                item.representedObject = @(me->panel_->plugin_command(instrument, [p[@"path"] UTF8String]).c_str());
+            }
+            if (m.numberOfItems == 1) [m addItemWithTitle:@"No plugins found" action:nil keyEquivalent:@""].enabled = NO;
+            const NSPoint at_ = [me.view convertPoint:me.view.window.mouseLocationOutsideOfEventStream fromView:nil];
+            [m popUpMenuPositioningItem:nil atLocation:at_ inView:me.view];
+        });
+    }] resume];
+    (void)at;
+}
+- (void)chooseMidi {
+    NSOpenPanel* panel = [NSOpenPanel openPanel];
+    panel.allowsMultipleSelection = YES;
+    panel.allowedContentTypes = @[[UTType typeWithFilenameExtension:@"mid"], [UTType typeWithFilenameExtension:@"midi"]];
+    [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse r) {
+        if (r == NSModalResponseOK) [self sendMidi:panel.URLs];
+    }];
+}
+// Each file to the engine, into the folder (and genre) chosen in the browser.
+- (void)sendMidi:(NSArray<NSURL*>*)urls {
+    const std::string into = panel_->drop_into();
+    NSCharacterSet* ok = NSCharacterSet.URLQueryAllowedCharacterSet.mutableCopy;
+    [(NSMutableCharacterSet*)ok removeCharactersInString:@"&=+?/"];
+    for (NSURL* u in urls) {
+        NSData* data = [NSData dataWithContentsOfURL:u];
+        NSString* name = u.lastPathComponent;
+        NSString* path = [NSString stringWithFormat:@"midi?name=%@", [name stringByAddingPercentEncodingWithAllowedCharacters:ok]];
+        if (!into.empty())
+            path = [path stringByAppendingFormat:@"&group=%@", [@(into.c_str()) stringByAddingPercentEncodingWithAllowedCharacters:ok]];
+        NSMutableURLRequest* q = [self request:path body:data ?: [NSData data]];
+        [q setValue:@"audio/midi" forHTTPHeaderField:@"Content-Type"];
+        __weak Controls* weak = self;
+        [[self.session dataTaskWithRequest:q completionHandler:^(NSData* answer, NSURLResponse* r, NSError* error) {
+            const NSInteger status = [r isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse*)r).statusCode : 0;
+            if (status >= 200 && status < 300) return;
+            NSString* why = error ? @"juce-hotload did not answer"
+                : answer.length ? [[NSString alloc] initWithData:answer encoding:NSUTF8StringEncoding] : @"it is too big";
+            dispatch_async(dispatch_get_main_queue(), ^{
+                Controls* me = weak;
+                if (!me) return;
+                me->panel_->say(std::string(name.UTF8String) + " was not loaded: " + (why.UTF8String ?: ""));
+                [me.view redraw];
+            });
+        }] resume];
+    }
+}
+
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication*)app {
     if (self.hostGone) return NSTerminateNow;
     self.hostGone = YES;

@@ -15,6 +15,7 @@
 
 namespace hotload::ui {
 using namespace stl::gui;
+using stl::gui::Rect;   // not the Mac's old QuickDraw Rect, which Cocoa brings in
 
 enum class CardStatus { None, On, Off, Failed };   // no dot; on (ok); bypassed (dim); crashed or hung (error)
 

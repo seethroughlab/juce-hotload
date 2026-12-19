@@ -14,6 +14,7 @@
 
 namespace hotload::ui {
 using namespace stl::gui;
+using stl::gui::Rect;   // not the Mac's old QuickDraw Rect, which Cocoa brings in
 
 struct NoteRow {
     int key = 60;
