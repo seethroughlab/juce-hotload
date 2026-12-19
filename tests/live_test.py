@@ -172,7 +172,8 @@ while '"event":"playing"' not in head:
 
 
 def look():
-    with urllib.request.urlopen(at + "state", timeout=5) as r:
+    base, _, token = at.partition("#")
+    with urllib.request.urlopen(urllib.request.Request(base + "state", headers={"X-Hotload": token}), timeout=5) as r:
         return json.loads(r.read())
 
 
@@ -214,8 +215,11 @@ for line in p.stdout:
         break
 
 
+base, _, token = (url or "").partition("#")   # the session's token rides after '#'
+
+
 def ask(path, body=None, headers=None):
-    req = urllib.request.Request(url + path, data=body.encode("latin1") if body is not None else None, headers=headers or {})
+    req = urllib.request.Request(base + path, data=body.encode("latin1") if body is not None else None, headers=headers or {})
     try:
         with urllib.request.urlopen(req, timeout=5) as r:
             return r.status, r.read().decode()
@@ -224,23 +228,26 @@ def ask(path, body=None, headers=None):
 
 
 check("the page is served", url and "<canvas" in ask("")[1], str(url))
-mine = {"X-Hotload": "1"}
+mine = {"X-Hotload": token}
+check("the address carries a token", len(token) == 32, str(url))
 check("a command without its header is refused", ask("command", "quit")[0] == 403)
-check("another host name is refused", ask("state", headers={"Host": "example.com"})[0] == 403)
+check("or with the wrong token", ask("command", "quit", {"X-Hotload": "1"})[0] == 403)
+check("the state needs it too", ask("state")[0] == 403 and ask("state", headers=mine)[0] == 200)
+check("another host name is refused", ask("state", headers={"Host": "example.com", **mine})[0] == 403)
 check("a note can be played", ask("note", "64", mine)[0] == 200)
 time.sleep(0.5)
-state = json.loads(ask("state")[1])
+state = json.loads(ask("state", headers=mine)[1])
 check("and is shown as played by hand", [n[1:] for n in state["notes"]] == [[64, 0.9, True]], str(state["notes"]))
 check("the plugin and the pattern are shown", state["plugin"]["instrument"] and state["pattern"] == "none", str(state)[:300])
 ask("command", "groove waltz", mine)
 time.sleep(1)
-check("a command from the page works", json.loads(ask("state")[1])["pattern"] == "waltz")
+check("a command from the page works", json.loads(ask("state", headers=mine)[1])["pattern"] == "waltz")
 track = b"\x00\x90\x48\x7f\x60\x80\x48\x00\x00\xff\x2f\x00"
 song = b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x00\x60MTrk" + len(track).to_bytes(4, "big") + track
 check("something that is no MIDI file is refused", ask("midi?name=x.mid", "hello", mine)[0] == 422)
 check("a MIDI file can be sent", ask("midi?name=..%2F..%2FOne%20note.mid", song.decode("latin1"), mine)[0] == 200)
 time.sleep(1)
-state = json.loads(ask("state")[1])
+state = json.loads(ask("state", headers=mine)[1])
 groups = {g["name"]: [i["id"] for i in g["items"]] for g in state["library"]}
 check("it is kept under its own name, and plays", "One note" in groups.get("Unsorted", []) and state["playing"] == "One note"
       and any(n[1] == 72 for n in state["notes"]), str(groups.get("Unsorted")) + str(state["playing"]))
@@ -248,15 +255,15 @@ check("the library starts with its folders", list(groups)[:6] == ["Drums", "Bass
       and "waltz" in groups["Drums"] and "Bass/Walking" in groups["Bass"], str(list(groups)))
 check("a file sent from a tab goes in its folder", ask("midi?name=Mine.mid&group=Leads", song.decode("latin1"), mine)[0] == 200)
 time.sleep(1)
-state = json.loads(ask("state")[1])
+state = json.loads(ask("state", headers=mine)[1])
 check("and plays from there", state["playing"] == "Leads/Mine" and state["transposes"], str(state["playing"]))
 ask("command", "transpose 12", mine)
 time.sleep(2)
-state = json.loads(ask("state")[1])
+state = json.loads(ask("state", headers=mine)[1])
 check("transpose moves it up", state["transpose"] == 12 and any(n[1] == 84 for n in state["notes"]), str(state["notes"][-4:]))
 ask("command", "groove waltz", mine)
 time.sleep(1)
-state = json.loads(ask("state")[1])
+state = json.loads(ask("state", headers=mine)[1])
 check("but leaves drums alone", not state["transposes"] and state["transpose"] == 12, str(state["transposes"]))
 ask("command", "quit", mine)
 out, _ = p.communicate(timeout=20)

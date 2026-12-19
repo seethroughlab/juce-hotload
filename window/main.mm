@@ -58,6 +58,7 @@
 
 @interface Controls : NSObject <NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, NSTextFieldDelegate>
 @property(strong) NSURL* url;          // where the controls are; nil while the start page is shown
+@property(strong) NSString* token;     // the session's, sent with every request (Panel::url)
 @property BOOL standalone;             // the app, not a terminal session's window
 @property(strong) NSTask* engine;
 @property(strong) NSMutableString* errors;   // the end of what the engine said on stderr
@@ -298,6 +299,7 @@
     NSString* kind = event[@"event"];
     if ([kind isEqual:@"panel"]) {
         self.url = [NSURL URLWithString:event[@"url"]];
+        self.token = self.url.fragment;   // over our own pipe, so the address can carry it
         [self showControls];
     } else if ([kind isEqual:@"choose"]) {
         [self showStart:nil choices:event[@"plugins"]];
@@ -326,10 +328,10 @@
 - (NSMutableURLRequest*)request:(NSString*)path body:(NSData*)body {
     NSMutableURLRequest* q = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:path relativeToURL:self.url]];
     q.timeoutInterval = 2;
+    [q setValue:self.token ?: @"" forHTTPHeaderField:@"X-Hotload"];   // the engine answers nothing without it
     if (body) {
         q.HTTPMethod = @"POST";
         q.HTTPBody = body;
-        [q setValue:@"1" forHTTPHeaderField:@"X-Hotload"];   // the engine takes posts only with this
     }
     return q;
 }
@@ -560,7 +562,7 @@
     q.HTTPMethod = @"POST";
     q.timeoutInterval = 2;
     q.HTTPBody = [@"quit" dataUsingEncoding:NSUTF8StringEncoding];
-    [q setValue:@"1" forHTTPHeaderField:@"X-Hotload"];
+    [q setValue:self.token ?: @"" forHTTPHeaderField:@"X-Hotload"];
     [[NSURLSession.sharedSession dataTaskWithRequest:q completionHandler:^(NSData*, NSURLResponse*, NSError*) {
         _exit(0);   // asked, or there is nobody left to ask
     }] resume];
@@ -581,7 +583,11 @@ int main(int argc, char** argv) {
         NSApplication* app = NSApplication.sharedApplication;
         static Controls* controls = [Controls new];
         controls.standalone = !terminal;
-        if (terminal) controls.url = [NSURL URLWithString:@(argv[1])];
+        if (terminal) {
+            controls.url = [NSURL URLWithString:@(argv[1])];
+            const char* token = std::getenv("JUCE_HOTLOAD_TOKEN");   // not on the command line: anyone may read that
+            controls.token = token ? @(token) : controls.url.fragment;
+        }
         std::signal(SIGPIPE, SIG_IGN);
 
         static dispatch_source_t gone, front;

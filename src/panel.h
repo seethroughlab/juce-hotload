@@ -20,7 +20,10 @@ public:
                std::function<std::string()> plugins,
                std::function<std::string(std::string name, std::string group, std::string bytes)> midi_file);
     void publish(std::string state);
+    // The page's address, with the session's token after '#' (never sent to the server: the page reads it and sends
+    // it back in X-Hotload on every request, as must anything else that talks to this).
     std::string url() const;
+    const std::string& token() const;
     // Opens the controls, or brings them to the front. `window`: in their own window (juce-hotload-window, beside this
     // program), if there is one. Returns whether that is where they are; otherwise the browser has them.
     bool open(bool window);
