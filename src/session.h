@@ -104,14 +104,15 @@ public:
 
     // Changes to the chain while it plays. Indexes count from 0; `at` may be effects().size() (the end). Each
     // returns false with `error` set when nothing changed, and leaves what to report in take_notices().
-    bool add_effect(const fs::path& bundle, std::size_t at, std::string* error);
+    // `id` picks one plugin of a bundle that holds several (empty: the first).
+    bool add_effect(const fs::path& bundle, std::size_t at, std::string* error, const std::string& id = {});
     bool remove_effect(std::size_t index, std::string* error);
     bool toggle_bypass(std::size_t index, std::string* error);
     bool move_effect(std::size_t from, std::size_t to, std::string* error);
     bool open_effect(std::size_t index, std::string* error);
     // The instrument whose sound goes into the plugin, when the plugin is an effect: put there (in place of the one
     // there now), or taken out.
-    bool set_instrument(const fs::path& bundle, std::string* error);
+    bool set_instrument(const fs::path& bundle, std::string* error, const std::string& id = {});
     bool remove_instrument(std::string* error);
     const Effect* instrument() const { return instrument_.get(); }
     bool open_instrument(std::string* error);
@@ -128,14 +129,15 @@ public:
     const std::vector<Effect>& effects() const { return effects_; }
 
 private:
-    std::unique_ptr<Running> launch(const fs::path& bundle, bool copy, std::string* error);
+    // `id`: which plugin of the bundle (its VST3 class ID or CLAP ID); empty: the first.
+    std::unique_ptr<Running> launch(const fs::path& bundle, bool copy, std::string* error, const std::string& id = {});
     bool attach(Running& r, std::string* error);
     void save_state();
     void load_effects();
     // Loads one effect (its remembered state given), attached and ready for a slot. `state` says what became of
     // the remembered state; `remembered` is the entry it was matched with, or null.
     bool load_effect(const fs::path& path, Effect* e, std::string* state, nlohmann::json* remembered,
-                     std::string* error, bool instrument = false);
+                     std::string* error, bool instrument = false, const std::string& id = {});
     void load_instrument();
     int free_slot() const;
     // Its settings and its window's place, as they are now, kept in it.

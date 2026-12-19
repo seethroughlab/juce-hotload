@@ -51,7 +51,8 @@ helper**, **played live**, **reloaded on every build**, with **the plugin's wind
   what can play into it. To sort them, juce-hotload reads each plugin's description once, each in its own helper
   so one that crashes takes nothing with it, and keeps what it read for next time. Many plugins say only that they
   are an effect, so the category often comes from the name; the rest are under Other. `juce-hotload plugins` lists
-  them all. A bundle holding more than one plugin is listed by its first, the one juce-hotload plays.
+  them all. A bundle that holds several plugins (Serum 2 and Serum 2 FX) lists each; typed, `add Serum2 --id ID`
+  picks one, with the ID `juce-hotload plugins --json` shows.
 - **Hears your keyboard and pads.** Notes from every MIDI device play on top of the beat (`groove none` for just
   you); plug one in at any time. `midi` lists them, `midi 2` hears only that one, `midi off` none. Notes only for
   now: no pitch bend, aftertouch or controllers.

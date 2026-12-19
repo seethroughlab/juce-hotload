@@ -636,6 +636,17 @@ int cmd_play(Options o) {
         return write_wav24(*file, x, sr, why) ? double(x.size() / 2) / sr : 0.0;
     };
     // The installed plugin meant by `name`; false (and told) when there is none, or several.
+    // "NAME --id ID": which plugin of a bundle that holds several. Takes it off the name.
+    auto take_id = [](std::string* name) {
+        const auto at = name->rfind(" --id ");
+        if (at == std::string::npos) return std::string();
+        std::string id = name->substr(at + 6);
+        id.erase(0, id.find_first_not_of(" \t"));
+        id.erase(id.find_last_not_of(" \t") + 1);
+        name->erase(at);
+        name->erase(name->find_last_not_of(" \t") + 1);
+        return id;
+    };
     auto installed = [&](const std::string& line, std::string name, const std::string& what, fs::path* out) {
         if (name.size() > 1 && (name.front() == '"' || name.front() == '\'') && name.back() == name.front())
             name = name.substr(1, name.size() - 2);
@@ -719,6 +730,7 @@ int cmd_play(Options o) {
                 "chain             the effects, in order",
                 "add NAME          an installed effect (part of its name, or its full path) at the end",
                 "add POS NAME      the same, as effect POS",
+                "  ... --id ID       one plugin of a bundle that holds several (juce-hotload plugins shows them)",
                 "remove N          effect N out of the chain",
                 "bypass N          effect N off, or on again",
                 "move N M          effect N to place M",
@@ -872,8 +884,10 @@ int cmd_play(Options o) {
                 if (!session->open_instrument(&error)) return command_error(line, error);
             } else {
                 fs::path found;
-                if (!installed(line, tail, "instrument", &found)) return;
-                if (!session->set_instrument(found, &error))
+                std::string name = tail;
+                const std::string id = take_id(&name);
+                if (!installed(line, name, "instrument", &found)) return;
+                if (!session->set_instrument(found, &error, id))
                     return command_error(line, "Could not use " + utf8(found.filename()) + ": " + error);
                 if (pattern_name == "none" && !lo.pattern_set) {
                     Pattern chord;   // something to hear it by
@@ -914,8 +928,9 @@ int cmd_play(Options o) {
             const auto first = rest.find_first_not_of(" \t"), last = rest.find_last_not_of(" \t");
             std::string name = first == std::string::npos ? std::string() : rest.substr(first, last - first + 1);
             fs::path found;
+            const std::string id = take_id(&name);
             if (!installed(line, name, "effect", &found)) return;
-            if (!session->add_effect(found, at, &error))
+            if (!session->add_effect(found, at, &error, id))
                 return command_error(line, "Could not add " + utf8(found.filename()) + ": " + error);
         } else if (cmd == "remove" || cmd == "bypass" || cmd == "open") {
             const std::size_t n = args.size() == 1 ? number(args[0]) : 0;

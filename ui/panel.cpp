@@ -638,6 +638,9 @@ void Panel::set_plugins(const std::string& json_text) {
         PluginItem p{ str(at(x, "path")), str(at(x, "format")), str(at(x, "name")),   str(at(x, "vendor")),
                       str(at(x, "kind")), str(at(x, "category")), str(at(x, "error")) };
         if (p.path.empty()) continue;
+        // One plugin of a bundle that holds several: its ID goes with the path, as the commands take it (and as
+        // Starred and Recent keep it).
+        if (const std::string id = str(at(x, "id")); !id.empty()) p.path += " --id " + id;
         // One row for a plugin installed as both VST3 and CLAP: the VST3, as the engine prefers, with the more
         // telling category of the two.
         auto same = std::find_if(all.begin(), all.end(), [&](const PluginItem& q) {

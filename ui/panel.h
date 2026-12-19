@@ -134,7 +134,8 @@ private:
 
     // The Plugins side.
     struct PluginItem {
-        std::string path, format, name, vendor, kind, category, error;
+        std::string path;   // the bundle's, with " --id ID" after it for one plugin of several
+        std::string format, name, vendor, kind, category, error;
     };
     std::vector<PluginItem> plugins_;
     bool have_plugins_ = false, scanning_ = false;

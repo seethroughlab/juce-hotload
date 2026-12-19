@@ -352,7 +352,8 @@ int main() {
                     { { "path", "/p/Beta Delay.clap" }, { "format", "CLAP" }, { "name", "Beta Delay" }, { "vendor", "B" }, { "kind", "effect" }, { "category", "Delay" } },
                     { { "path", "/p/Beta Delay.vst3" }, { "format", "VST3" }, { "name", "Beta Delay" }, { "vendor", "B" }, { "kind", "effect" }, { "category", "Other" } },
                     { { "path", "/p/Gamma.vst3" }, { "format", "VST3" }, { "name", "Gamma" }, { "vendor", "" }, { "kind", "unknown" }, { "category", "Other" } },
-                    { { "path", "/p/Synth.vst3" }, { "format", "VST3" }, { "name", "Synth" }, { "vendor", "S" }, { "kind", "instrument" }, { "category", "Synth" } } } } };
+                    { { "path", "/p/Synth.vst3" }, { "format", "VST3" }, { "name", "Synth" }, { "vendor", "S" }, { "kind", "instrument" }, { "category", "Synth" } },
+                    { { "path", "/p/Synth.vst3" }, { "id", "FX01" }, { "format", "VST3" }, { "name", "Synth FX" }, { "vendor", "S" }, { "kind", "effect" }, { "category", "Other" } } } } };
             panel.set_plugins(plugs.dump());
             CHECK(!panel.plugins_scanning());
             nlohmann::json saved;
@@ -390,6 +391,11 @@ int main() {
             m.y = 650;
             CHECK(panel.pointer_drag(m));
             CHECK(panel.pointer_up(m) && sent.back() == "add 1 /p/Gamma.vst3");
+            // One plugin of a bundle that holds several: added with its ID.
+            e.y = first + 84;   // Synth FX, after Gamma
+            e.clicks = 2;
+            CHECK(panel.pointer_down(e) && sent.back() == "add 3 /p/Synth.vst3 --id FX01");
+            e.clicks = 1;
             // Instruments, to play into the effect.
             e.x = 213;
             e.y = panel.search_rect().y + 28 + 8 + 12;

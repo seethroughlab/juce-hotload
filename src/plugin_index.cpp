@@ -141,8 +141,10 @@ std::string stamp_of(const fs::path& bundle) {
     return std::to_string(static_cast<long long>(t.time_since_epoch().count()));
 }
 
+constexpr int kCacheVersion = 2;   // 2: an entry for each plugin of a bundle, with its ID
+
 json entry_json(const IndexedPlugin& p, bool with_stamp) {
-    json j = {{"path", p.path}, {"format", p.format}, {"name", p.name},     {"vendor", p.vendor},
+    json j = {{"path", p.path}, {"id", p.id}, {"format", p.format}, {"name", p.name},     {"vendor", p.vendor},
               {"kind", p.kind}, {"category", p.category}, {"version", p.version}};
     if (!p.error.empty()) j["error"] = p.error;
     if (with_stamp) j["stamp"] = p.stamp;
@@ -194,14 +196,15 @@ json PluginIndex::to_json() {
 }
 
 void PluginIndex::run() {
-    // What was read before, by path.
+    // What was read before, by path (a bundle may have several entries). A cache from before IDs is read again.
     std::vector<IndexedPlugin> known;
     const json cached = read_memory(cache_);
-    if (cached.contains("plugins") && cached["plugins"].is_array())
+    if (cached.value("version", 0) == kCacheVersion && cached.contains("plugins") && cached["plugins"].is_array())
         for (const auto& j : cached["plugins"]) {
             if (!j.is_object()) continue;
             IndexedPlugin p;
             p.path = j.value("path", "");
+            p.id = j.value("id", "");
             p.format = j.value("format", "");
             p.name = j.value("name", "");
             p.vendor = j.value("vendor", "");
@@ -214,23 +217,24 @@ void PluginIndex::run() {
         }
 
     // Every installed bundle: the known ones as they were, the others to read.
-    std::vector<IndexedPlugin> all;
-    std::vector<std::size_t> todo;
+    std::vector<IndexedPlugin> all;   // as listed while reading: one placeholder for each bundle to read
+    std::vector<IndexedPlugin> todo;
     for (const auto& bundle : list_installed()) {
         IndexedPlugin p;
         p.path = utf8(bundle);
         p.format = bundle.extension() == ".clap" ? "CLAP" : "VST3";
         p.stamp = stamp_of(bundle);
-        const auto k = std::find_if(known.begin(), known.end(),
-                                    [&](const IndexedPlugin& q) { return q.path == p.path && q.stamp == p.stamp; });
-        if (k != known.end() && !k->stamp.empty() && k->error.empty()) {   // one that failed is tried again
-            all.push_back(*k);
-            continue;
-        }
+        bool have = false;
+        for (const auto& q : known)
+            if (q.path == p.path && q.stamp == p.stamp && !q.stamp.empty() && q.error.empty()) {   // failed: again
+                all.push_back(q);
+                have = true;
+            }
+        if (have) continue;
         p.name = utf8(bundle.stem());
         p.kind = "unknown";
         p.category = "Other";
-        todo.push_back(all.size());
+        todo.push_back(p);
         all.push_back(std::move(p));
     }
     auto by_name = [](const IndexedPlugin& a, const IndexedPlugin& b) { return lower(a.name) < lower(b.name); };
@@ -241,38 +245,45 @@ void PluginIndex::run() {
         left_ = todo.size();
     }
 
-    // Read the rest, four at a time.
+    // Read the rest, four at a time; each bundle becomes an entry for each plugin in it.
     std::atomic<std::size_t> next{0};
     auto work = [&] {
         for (;;) {
             const std::size_t n = next++;
             if (n >= todo.size() || stop_) return;
-            IndexedPlugin& p = all[todo[n]];
+            IndexedPlugin p = todo[n];
+            std::vector<IndexedPlugin> got;
             HelperProcess helper;
             std::string error;
             if (!helper.start(helper_, &error)) {
                 p.error = error.empty() ? "the helper did not start" : error;
             } else {
                 const auto reply = helper.call({{"cmd", "describe"}, {"path", p.path}}, 15000);
-                if (!reply) {
-                    p.error = "it crashed or did not answer";
-                } else if (!reply->value("ok", false)) {
-                    p.error = reply->value("error", std::string("it could not be read"));
-                } else if ((*reply)["plugins"].is_array() && !(*reply)["plugins"].empty()) {
-                    const json& c = (*reply)["plugins"][0];
-                    p.name = c.value("name", p.name);
-                    p.vendor = c.value("vendor", "");
-                    p.version = c.value("version", "");
-                    const bool instrument = c.value("instrument", false);
-                    p.kind = instrument ? "instrument" : "effect";
-                    p.category = plugin_category(c.value("categories", ""), p.name, instrument);
+                if (!reply) p.error = "it crashed or did not answer";
+                else if (!reply->value("ok", false)) p.error = reply->value("error", std::string("it could not be read"));
+                else if ((*reply)["plugins"].is_array()) {
+                    const json& list = (*reply)["plugins"];
+                    for (const json& c : list) {
+                        IndexedPlugin q = p;
+                        q.id = list.size() > 1 ? c.value("id", "") : "";
+                        q.name = c.value("name", "");
+                        if (q.name.empty()) q.name = p.name;
+                        q.vendor = c.value("vendor", "");
+                        q.version = c.value("version", "");
+                        const bool instrument = c.value("instrument", false);
+                        q.kind = instrument ? "instrument" : "effect";
+                        q.category = plugin_category(c.value("categories", ""), q.name, instrument);
+                        got.push_back(std::move(q));
+                    }
                 }
                 helper.stop();
             }
-            if (p.name.empty()) p.name = utf8(from_utf8(p.path).stem());
+            if (got.empty()) got.push_back(p);
             const std::lock_guard<std::mutex> g(mu_);
-            for (auto& q : plugins_)
-                if (q.path == p.path) q = p;
+            plugins_.erase(std::remove_if(plugins_.begin(), plugins_.end(),
+                                          [&](const IndexedPlugin& q) { return q.path == p.path; }),
+                           plugins_.end());
+            plugins_.insert(plugins_.end(), got.begin(), got.end());
             std::sort(plugins_.begin(), plugins_.end(), by_name);
             if (left_) --left_;
         }
@@ -282,12 +293,15 @@ void PluginIndex::run() {
     for (auto& w : workers) w.join();
 
     json list = json::array();
-    for (const auto& p : all)
-        if (p.kind != "unknown" || !p.error.empty()) list.push_back(entry_json(p, true));
+    {
+        const std::lock_guard<std::mutex> g(mu_);
+        for (const auto& p : plugins_)
+            if (p.kind != "unknown" || !p.error.empty()) list.push_back(entry_json(p, true));
+    }
     if (!stop_) {
         std::error_code ec;
         fs::create_directories(cache_.parent_path(), ec);
-        write_memory(cache_, {{"plugins", list}});
+        write_memory(cache_, {{"version", kCacheVersion}, {"plugins", list}});
     }
     const std::lock_guard<std::mutex> g(mu_);
     scanning_ = false;

@@ -5,7 +5,7 @@
 // plugins.json beside the remembered sessions, by path and modification time, so only new or changed bundles
 // are read again.
 //
-// The engine plays the first plugin a bundle offers, so a bundle is one entry here, described by that plugin.
+// A bundle that holds several plugins (Serum 2 and its FX) is an entry for each, with `id` set to say which.
 #include <atomic>
 #include <filesystem>
 #include <mutex>
@@ -21,6 +21,7 @@ namespace fs = std::filesystem;
 
 struct IndexedPlugin {
     std::string path, format;      // format "VST3" | "CLAP"
+    std::string id;                // which plugin of the bundle, when it holds several; else empty
     std::string name, vendor, version;
     std::string kind;              // "effect", "instrument", or "unknown" (it could not be read)
     std::string category;          // plugin_category()
@@ -45,7 +46,7 @@ public:
     // Lists the installed bundles and reads the new or changed ones in the background, a few at a time. Only the
     // first call starts it; any thread may call it.
     void start();
-    // {"scanning": bool, "left": N, "plugins": [{path, format, name, vendor, kind, category, error}]}, by name.
+    // {"scanning": bool, "left": N, "plugins": [{path, id, format, name, vendor, kind, category, error}]}, by name.
     nlohmann::json to_json();
 
 private:
