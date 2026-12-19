@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 # macOS 14.4: the helper and the app wake each other with os_sync_wait_on_address.
 set(CMAKE_OSX_DEPLOYMENT_TARGET "14.4" CACHE STRING "Oldest macOS supported")
-project(juce_hotload VERSION 0.1.0 LANGUAGES C CXX)
+project(juce_hotload VERSION 0.1.1 LANGUAGES C CXX)
 if(APPLE)
     enable_language(OBJCXX)   # the helper's window and run loop (helper/ui_mac.mm)
 endif()
