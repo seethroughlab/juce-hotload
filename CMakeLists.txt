@@ -120,10 +120,11 @@ endif()
 if(APPLE)
     # The GUI: files copied from Antiphon's GUI base (third_party/stl_gui, MIT; see its README for what needs what)
     # and juce-hotload's own controls and theme (ui/).
-    add_library(hotload_gui STATIC third_party/stl_gui/gui/mac/renderer_2d.mm third_party/stl_gui/gui/mac/view.mm)
+    add_library(hotload_gui STATIC third_party/stl_gui/gui/mac/renderer_2d.mm third_party/stl_gui/gui/mac/view.mm
+        ui/panel.cpp)
     target_include_directories(hotload_gui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stl_gui ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_options(hotload_gui PRIVATE -fobjc-arc)
-    target_link_libraries(hotload_gui PUBLIC "-framework Cocoa" "-framework CoreText")
+    target_link_libraries(hotload_gui PUBLIC nlohmann_json::nlohmann_json "-framework Cocoa" "-framework CoreText")
 endif()
 
 add_executable(juce-hotload src/main.cpp)

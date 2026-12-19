@@ -5,6 +5,7 @@
 #include "gui/controls.h"
 #include "ui/list.h"
 #include "ui/notes.h"
+#include "ui/panel.h"
 #include "gui/renderer_2d.h"
 #include "gui/theme.h"
 #include "ui/theme.h"
@@ -158,6 +159,40 @@ void gallery(gui::Renderer2D& r, float W, float H) {
     gui::draw_text_r(r, W - 14, H - foot + 8, "0 late blocks · MacBook Pro Speakers", s.dim, 1.f, s.fs_label);
 }
 
+
+// A state as the engine's /state gives it: a drum plugin with a library, two effects (one bypassed), notes coming in.
+std::string sample_state(int first_note) {
+    nlohmann::json lib = nlohmann::json::array();
+    nlohmann::json drums = { { "name", "Drums" }, { "items", nlohmann::json::array() } };
+    drums["items"].push_back({ { "id", "four-on-the-floor" }, { "name", "Four on the floor" }, { "tempo", 124 }, { "builtin", true } });
+    drums["items"].push_back({ { "id", "deep-house" }, { "name", "Deep house shuffle" }, { "tempo", 122 }, { "builtin", true } });
+    for (const char* g : { "House", "Hip hop", "Jazz", "Rock" })
+        for (int i = 1; i <= 5; ++i)
+            drums["items"].push_back({ { "id", std::string("Drums/") + g + "/Groove " + std::to_string(i) },
+                                       { "name", std::string(g) + " groove " + std::to_string(i) },
+                                       { "genre", g }, { "tempo", 90 + i * 7 } });
+    drums["items"].push_back({ { "id", "Drums/chicago-jack" }, { "name", "chicago-jack" }, { "tempo", 126 } });
+    lib.push_back({ { "name", "Bass" }, { "items", { { { "id", "Bass/Jazz/Walk" }, { "name", "Walking in F" }, { "genre", "Jazz" } } } } });
+    lib.push_back({ { "name", "Chords" }, { "items", nlohmann::json::array() } });
+    lib.push_back(drums);
+    nlohmann::json notes = nlohmann::json::array();
+    for (int i = 0; i < 12; ++i) notes.push_back({ first_note + i, i % 4 == 0 ? 36 : i % 4 == 2 ? 38 : 42, i % 2 ? 0.5 : 1.0, i == 7 });
+    nlohmann::json st = {
+        { "message", "Reloaded MyDelay (build 14) in 0.4 s" }, { "pattern", "House groove 3" }, { "vary", true },
+        { "reloads", 14 }, { "paused", false }, { "beats", 9.5 }, { "tempo", 104.0 }, { "device", "MacBook Pro Speakers" },
+        { "late", 0 }, { "library", lib }, { "playing", "Drums/House/Groove 3" }, { "transpose", 0 }, { "transposes", false },
+        { "auto_tempo", true }, { "beats_per_bar", 4 }, { "level", 0.3 }, { "load", 0.12 },
+        { "song", { { "name", "" }, { "channels", nlohmann::json::array() }, { "channel", 0 } } },
+        { "midi", { { { "name", "Keystep" }, { "on", true } }, { { "name", "IAC Bus 1" }, { "on", true } } } },
+        { "notes", notes }, { "source", "House groove 3" },
+        { "plugin", { { "name", "MyDelay" }, { "format", "VST3" }, { "version", "1.2.0" }, { "instrument", false }, { "drums", true }, { "inputs", 2 } } },
+        { "instrument", { { "name", "Xenokit" }, { "format", "CLAP" }, { "failed", false }, { "load", 0.08 } } },
+        { "effects", { { { "name", "Valhalla Room" }, { "format", "VST3" }, { "bypassed", false }, { "failed", false }, { "load", 0.31 } },
+                       { { "name", "Pro-L 2" }, { "format", "VST3" }, { "bypassed", true }, { "failed", false }, { "load", 0.0 } } } },
+    };
+    return st.dump();
+}
+
 }  // namespace
 
 int main() {
@@ -273,6 +308,50 @@ int main() {
             CHECK(near(px, s.warn));
             c.at(6, 2, px);
             CHECK(near(px, s.recess));
+        }
+
+
+        // --- the whole panel, from a state ---
+        {
+            hotload::ui::Panel panel;
+            std::vector<std::string> sent;
+            panel.command = [&](const std::string& c) { sent.push_back(c); };
+            CHECK(panel.set_state(sample_state(1)));
+            CHECK(!panel.set_state(sample_state(1)));   // the same: nothing to draw again
+            CHECK(panel.set_state(sample_state(3)));    // two notes more
+            CHECK(panel.title() == "MyDelay in juce-hotload");
+            CHECK(panel.drop_into() == "");             // before the first draw nothing is chosen
+            Canvas c(1240, 800, 2);
+            r.begin(c.ctx, 1240, 800);
+            panel.draw(r, 1240, 800);
+            r.end();
+            CHECK(panel.drop_into() == "Drums/House");   // the folder and genre of what is playing
+            const auto mids = panel.midi_choices();
+            CHECK(mids.size() == 4 && mids[0].chosen && mids[0].command == "midi all" && mids[3].command == "midi off");
+            CHECK(panel.plugin_command(false, "/p/X.vst3") == "add 3 /p/X.vst3");
+            // Pressing the pause button (the first in the bar after the name) sends pause.
+            gui::PointerEvent e;
+            e.x = 14 + 160 + 14 + 20;
+            e.y = 26;
+            CHECK(panel.pointer_down(e) && !sent.empty() && sent.back() == "pause");
+            // Space does the same.
+            gui::KeyEvent k;
+            k.key = gui::Key::Space;
+            CHECK(panel.key_down(k) && sent.back() == "pause");
+            // Choosing another folder clears the genre: files then go in the folder itself.
+            e.x = 20;
+            e.y = panel.search_rect().y + 38 + 6;   // the first folder, Bass
+            CHECK(panel.pointer_down(e) && panel.drop_into() == "Bass");
+            if (const char* path = std::getenv("JUCE_HOTLOAD_PANEL")) {
+                Canvas c2(1240, 800, 2);
+                r.begin(c2.ctx, 1240, 800);
+                hotload::ui::Panel shown;
+                shown.set_state(sample_state(1));
+                shown.set_state(sample_state(5));
+                shown.draw(r, 1240, 800);
+                r.end();
+                CHECK(c2.save(path));
+            }
         }
 
         // --- the gallery ---
