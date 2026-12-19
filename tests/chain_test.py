@@ -19,6 +19,11 @@ MEMORY = tempfile.mkdtemp(prefix="jhl-memory-")
 os.environ["JUCE_HOTLOAD_STATE_DIR"] = MEMORY
 
 
+# Late blocks allowed where none should be: 0, unless the machine is a shared one that stalls now and then
+# (CI sets JUCE_HOTLOAD_LATE_OK; a GitHub Mac runner has taken 140 ms over one 3 ms block).
+LATE_OK = int(os.environ.get("JUCE_HOTLOAD_LATE_OK", "0"))
+
+
 def check(name, ok, detail=""):
     global failures
     print(("ok   " if ok else "FAIL ") + name + (f"  ({detail})" if detail else ""))
@@ -72,7 +77,7 @@ forget()
 rc, r, err, ev = play("--seconds", "1.5", "--then", GAIN)
 ratio = r.get("peak", 0) / base_peak if base_peak else 0
 check("through an effect", rc == 0 and abs(ratio - 0.5) < 0.02, f"rc {rc}, ratio {ratio:.3f}, {err.strip()[-300:]}")
-check("an effect costs no late blocks", r.get("late", 1) == 0 and r.get("blocks", 0) > 200, str(r))
+check("an effect costs no late blocks", r.get("late", 1) <= LATE_OK and r.get("blocks", 0) > 200, str(r))
 fx = of(ev, "effect")
 check("the effect is reported", len(fx) == 1 and fx[0]["info"]["id"] == "org.juce-hotload.test.gain"
       and fx[0]["state"] == "fresh", str(fx))
@@ -81,7 +86,7 @@ check("the effect is reported", len(fx) == 1 and fx[0]["info"]["id"] == "org.juc
 forget()
 rc, r, err, ev = play("--seconds", "1.5", "--then", GAIN, "--then", GAIN)
 ratio = r.get("peak", 0) / base_peak if base_peak else 0
-check("through two effects in turn", rc == 0 and abs(ratio - 0.25) < 0.02 and r.get("late", 1) == 0,
+check("through two effects in turn", rc == 0 and abs(ratio - 0.25) < 0.02 and r.get("late", 1) <= LATE_OK,
       f"rc {rc}, ratio {ratio:.3f}, {r}")
 
 # The effect's state is remembered and restored on the next run, matched by path and plugin ID.
@@ -111,7 +116,7 @@ missing = os.path.join(MEMORY, "No Such Effect.clap")
 rc, r, err, ev = play("--seconds", "1", "--then", missing, "--then", GAIN, env={"JHL_TEST_GAIN_START": "0.5"})
 failed = of(ev, "effect_failed")
 check("an effect that fails to load is reported", len(failed) == 1 and failed[0]["index"] == 1, str(failed))
-check("and skipped", rc == 0 and r.get("peak", 0) > 0.1 and r.get("late", 1) == 0, str(r))
+check("and skipped", rc == 0 and r.get("peak", 0) > 0.1 and r.get("late", 1) <= LATE_OK, str(r))
 rc, r, err, ev = play("--seconds", "1", "--then", SYNTH)
 failed = of(ev, "effect_failed")
 check("an instrument is not an effect", len(failed) == 1 and "not an effect" in failed[0].get("error", ""),
@@ -159,7 +164,7 @@ rc, r, err, ev = play("--seconds", "6", "--settle", "300", "--then", GAIN, plugi
                       env={"JHL_TEST_GAIN_START": "0.25"})
 stats = of(ev, "stats")
 when = [(round(x.get("t", 0), 1), x.get("late")) for x in stats]   # each second's late blocks, and when it reloaded
-check("a reload with an effect", rc == 0 and len(of(ev, "reloaded")) == 1 and r.get("late", 1) == 0,
+check("a reload with an effect", rc == 0 and len(of(ev, "reloaded")) == 1 and r.get("late", 1) <= LATE_OK,
       f"{r}; late each second {when}; reloaded at {[round(x.get('t', 0), 2) for x in of(ev, 'reloaded')]}")
 check("the effect is loaded once", len(of(ev, "effect")) == 1, str(of(ev, "effect")))
 check("and is still heard after the reload", bool(stats) and abs(stats[-1].get("peak", 0) / base_peak - 0.25) < 0.02,
@@ -172,7 +177,7 @@ rc, r, err, ev = play("--seconds", "1.5", "--then", GAIN, windows=True, env=gui)
 wins = of(ev, "window")
 check("windows open for the plugin and the effect", rc == 0 and sorted(w["of"] for w in wins) == ["effect", "plugin"],
       f"rc {rc}, {wins}, {err.strip()[-300:]}")
-check("closing them does not stop playing", r.get("late", 1) == 0 and r.get("peak", 0) > 0.1, str(r))
+check("closing them does not stop playing", r.get("late", 1) <= LATE_OK and r.get("peak", 0) > 0.1, str(r))
 files = memory_files()
 mem = json.load(open(files[0])) if files else {}
 check("their frames are remembered", bool(mem.get("window")) and bool(mem.get("effects", [{}])[0].get("window")),
@@ -303,7 +308,7 @@ check("chain lists it", len(chains(ev)) == 3 and chains(ev)[1] == ["Test Gain.cl
 check("it is heard at once (gain 0.5)", near_all(ratios(ev, 2.2, 3.4), 0.5), str(ratios(ev)))
 check("remove takes it out", len(of(ev, "effect_removed")) == 1 and chains(ev)[2:] == [[]], str(chains(ev)))
 check("and the level is back", near_all(ratios(ev, 4.6), 1.0), str(ratios(ev)))
-check("adding and removing cost no late blocks", r.get("late", 1) == 0 and r.get("blocks", 0) > 900, str(r))
+check("adding and removing cost no late blocks", r.get("late", 1) <= LATE_OK and r.get("blocks", 0) > 900, str(r))
 
 # bypass toggles, with no late blocks.
 forget()
@@ -312,7 +317,7 @@ byp = [x.get("bypassed") for x in of(ev, "effect_bypass")]
 check("bypass toggles", byp == [True, False], str(of(ev, "effect_bypass")))
 check("bypassed, it is not heard", near_all(ratios(ev, 2.2, 3.4), 1.0), str(ratios(ev)))
 check("on again, it is", near_all(ratios(ev, 4.7), 0.5), str(ratios(ev)))
-check("bypassing costs no late blocks", r.get("late", 1) == 0, str(r))
+check("bypassing costs no late blocks", r.get("late", 1) <= LATE_OK, str(r))
 
 # move reorders; add POS puts it there.
 forget()
@@ -322,7 +327,7 @@ check("add POS NAME adds it there", chains(ev)[:1] == [["Test Gain.clap", "Echo 
 check("move reorders", chains(ev)[1:] == [["Echo Gain.clap", "Test Gain.clap"], ["Test Gain.clap", "Echo Gain.clap"]],
       str(chains(ev)))
 check("both are heard (a quarter)", near_all(ratios(ev, 2.2), 0.25), str(ratios(ev)))
-check("moving costs no late blocks", r.get("late", 1) == 0, str(r))
+check("moving costs no late blocks", r.get("late", 1) <= LATE_OK, str(r))
 
 # Names that do not do: unknown, ambiguous, an instrument; the chain stays as it was.
 forget()
@@ -340,7 +345,7 @@ if len(errs) == 6:
     check("a number not in the chain", "no effect 3" in errs[4]["error"], str(errs[4]))
     check("an unknown command", "No command bogus" in errs[5]["error"], str(errs[5]))
 check("nothing changed", chains(ev) == [[os.path.basename(GAIN)]] and not of(ev, "effect_added"), str(chains(ev)))
-check("and it played on time", rc == 0 and r.get("late", 1) == 0, str(r))
+check("and it played on time", rc == 0 and r.get("late", 1) <= LATE_OK, str(r))
 
 # The next run with no --then starts with the chain as it was left: order, bypass, state.
 forget()
@@ -373,7 +378,7 @@ rc, r, err, ev = live([(2.6, "add test gain"), (3.0, "add echo gain"), (4.5, "re
                       "--settle", "300", plugin=build, seconds=7)
 check("a reload while the chain changes", rc == 0 and len(of(ev, "reloaded")) == 1 and len(of(ev, "effect_added")) == 2
       and len(of(ev, "effect_removed")) == 1, f"rc {rc}, {[x.get('event') for x in ev]}")
-check("no late blocks", r.get("late", 1) == 0, f"{r}; late each second {[(x['t'], x['late']) for x in of(ev, 'stats')]}")
+check("no late blocks", r.get("late", 1) <= LATE_OK, f"{r}; late each second {[(x['t'], x['late']) for x in of(ev, 'stats')]}")
 check("the chain after it", chains(ev) == [["Test Gain.clap"]], str(chains(ev)))
 check("is heard after it", near_all(ratios(ev, 6.0), 0.5), str(ratios(ev)))
 
@@ -382,7 +387,7 @@ forget()
 rc, r, err, ev = live([(0.5, "add test gain\nremove 1\n" * 10 + "chain")], seconds=6)
 check("ten effects added and removed in turn", len(of(ev, "effect_added")) == 10 and len(of(ev, "effect_removed")) == 10
       and chains(ev) == [[]], str(of(ev, "command_error")))
-check("with no late blocks", rc == 0 and r.get("late", 1) == 0, str(r))
+check("with no late blocks", rc == 0 and r.get("late", 1) <= LATE_OK, str(r))
 # And no more than eight at once.
 forget()
 rc, r, err, ev = live([(0.5, "add test gain\n" * 9 + "chain")], seconds=4)
