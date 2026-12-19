@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Projucer projects.** Open the folder with your `.jucer` file (or the file itself), and build in Xcode or
+  Visual Studio as usual: juce-hotload works out where each configuration's plugin is built, by the Projucer's own
+  rules, and reloads it on every build.
+
 ## 0.1.1 (2026-12-19)
 
 - **Plugins with more than one output or input bus no longer crash** (Sonic Charge Microtonic, for one, with its

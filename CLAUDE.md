@@ -6,7 +6,8 @@ crossfaded in while it plays. Not affiliated with JUCE. MIT. Keep it small: a ho
 change it, not a DAW.
 
 ## Where things are
-- `src/`: the app. `discovery` (plugin targets from the CMake File API), `watch` (a build is ready once its files
+- `src/`: the app. `discovery` (plugin targets from the CMake File API), `jucer` (or from a Projucer project's
+  `.jucer` file and exporters), `watch` (a build is ready once its files
   stop changing), `copies` (load a copy, never the build), `helper_process` (one JSON object per line to a helper),
   `ipc` + `live` (the sound card in the app; each block handed to a helper through shared memory, with a deadline),
   `session` (the build playing now, the switch to the next, the effects after it, the windows), `panel` +

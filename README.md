@@ -33,6 +33,9 @@ computer only.
   so every VST3, CLAP, AU and Standalone output of every configuration is known by its real path, with no
   scanning and no picking files. Build folders up to two levels down (`build/`, `cmake-build-debug/`,
   `out/build/x64-Debug/`) are found when their source is your project.
+- **Projucer projects too.** With no CMake build folder, it reads your `.jucer` file and works out where Xcode
+  (macOS) or Visual Studio (Windows) builds each configuration's plugin, by the Projucer's own rules, including a
+  custom binary path or target name. Build in your IDE as usual. The Projucer can't build CLAP, so it plays the VST3.
 - **Reads a VST3's identity without loading it**, from the `moduleinfo.json` JUCE writes into the bundle.
 - **Notices finished builds.** `watch` reports a build once its files have changed and then stayed still (JUCE
   writes several files, and rewrites `moduleinfo.json` after the link).
@@ -193,7 +196,6 @@ so they need no third-party plugin and no sound card (the window tests open real
 
 - Audio input for effects (they hear a test signal, or an instrument you choose).
 - Pitch bend, mod wheel and other controllers from a MIDI keyboard: only notes for now.
-- Projucer projects: CMake ones only.
 - Audio Units: VST3 and CLAP only.
 - The native window on Windows: the controls are a page in your browser there.
 - Linux.
