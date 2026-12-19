@@ -553,6 +553,37 @@ void test_midi_file() {
     }
 }
 
+// A new user's library: the starters, and the patterns that come with juce-hotload copied in beside them.
+void test_bundled_library() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("jhl-bundled-" + std::to_string(std::random_device{}()));
+    const fs::path from = dir / "bundled";
+    fs::create_directories(from / "Bass" / "Jazz");
+    {
+        std::ofstream f(from / "Bass" / "Jazz" / "Walk.mid", std::ios::binary);
+        f << "MThd";
+    }
+#ifdef _WIN32
+    _putenv_s("JUCE_HOTLOAD_STATE_DIR", (dir / "state").string().c_str());
+    _putenv_s("JUCE_HOTLOAD_BUNDLED_MIDI", from.string().c_str());
+#else
+    setenv("JUCE_HOTLOAD_STATE_DIR", (dir / "state").string().c_str(), 1);
+    setenv("JUCE_HOTLOAD_BUNDLED_MIDI", from.string().c_str(), 1);
+#endif
+    CHECK(bundled_library() == from);
+    seed_library();
+    CHECK(fs::exists(library_folder() / "Bass" / "Jazz" / "Walk.mid"));   // the bundled one
+    CHECK(!library_file("Bass/Walking").empty());                          // and the starter beside it
+#ifdef _WIN32
+    _putenv_s("JUCE_HOTLOAD_BUNDLED_MIDI", "");
+#else
+    unsetenv("JUCE_HOTLOAD_BUNDLED_MIDI");
+#endif
+    CHECK(bundled_library().empty());   // with JUCE_HOTLOAD_STATE_DIR set: none unless named
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+
 void test_library() {
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / ("jhl-library-" + std::to_string(std::random_device{}()));
@@ -624,6 +655,7 @@ int main() {
     test_shared_audio();
     test_build_copies();
     test_plugin_category();
+    test_bundled_library();
     test_mac_ninja();
     test_windows_visual_studio();
     test_no_reply_yet();

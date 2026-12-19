@@ -9,6 +9,23 @@ juce-hotload is an independent community project, not affiliated with or endorse
 Built so far: **finding your plugin, noticing new builds** (milestone 1), and milestone 2: **each build in its own
 helper**, **played live**, **reloaded on every build**, with **the plugin's window** and **effects after it**.
 
+## Get it
+
+Download the latest release from [Releases](https://github.com/seethroughlab/juce-hotload/releases):
+
+- **macOS 14.4 or later** (Apple silicon or Intel): open `juce-hotload-<version>-macOS.dmg` and drag
+  **juce-hotload** to Applications. Open it, then choose your project's folder (or a build folder) with **Open…**.
+  It plays your plugin and reloads it each time you build. `juce-hotload.app/Contents/Helpers/juce-hotload` is the
+  same tool for the terminal (below).
+- **Windows 10 or later** (64-bit): unzip `juce-hotload-<version>-Windows.zip` anywhere and run
+  `juce-hotload.exe play path\to\your\project` from a terminal. The controls open in your browser. Windows may
+  warn that the download is from an unknown publisher.
+
+The first time, juce-hotload makes a MIDI library in `Music/juce-hotload/MIDI` (in your home folder) with 420
+patterns by instrument and genre; drop your own `.mid` files on the window, or into that folder, to add to it.
+It keeps its settings in your user folder and sends nothing anywhere: its controls talk to it on your own
+computer only.
+
 ## What it does now
 
 - **Finds your plugin targets from CMake itself.** Point it at your project folder (or a build folder). It asks
@@ -174,7 +191,14 @@ so they need no third-party plugin and no sound card (the window tests open real
 
 ## Not yet
 
-Audio input for effects, `.mid` files as patterns, Projucer projects: see the design doc.
+- Audio input for effects (they hear a test signal, or an instrument you choose).
+- Pitch bend, mod wheel and other controllers from a MIDI keyboard: only notes for now.
+- Projucer projects: CMake ones only.
+- Audio Units: VST3 and CLAP only.
+- The native window on Windows: the controls are a page in your browser there.
+- Linux.
+
+See the design doc for what is planned.
 
 ## Licence
 

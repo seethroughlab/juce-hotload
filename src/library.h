@@ -28,9 +28,16 @@ struct LibraryGroup {
 // ~/Music/juce-hotload/MIDI (with JUCE_HOTLOAD_STATE_DIR set, a folder in there instead).
 fs::path library_folder();
 
-// The first time only: makes the folder, its starter subfolders and a few short files in each. A folder that is
-// there already is left as it is, so what you delete stays deleted.
+// The first time only: makes the folder, its starter subfolders and a few short files in each, and copies in the
+// library that comes with juce-hotload (bundled_library()). A folder that is there already is left as it is, so
+// what you delete stays deleted.
 void seed_library();
+
+// The patterns that come with juce-hotload, by instrument and genre (tools/make_midi_library.py writes them at
+// build time): in the app's Resources, or a MIDI folder beside the program or one up from it (a build folder).
+// $JUCE_HOTLOAD_BUNDLED_MIDI names another; with $JUCE_HOTLOAD_STATE_DIR set (tests) there is none unless it does.
+// Empty when there is none.
+fs::path bundled_library();
 
 // Every group, built-ins first in each; a file directly in the library is in "Unsorted", and the test patterns
 // are in "Checks".

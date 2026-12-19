@@ -95,7 +95,7 @@ dialog::backdrop{background:#0008}#found{max-height:50vh;overflow:auto;margin-to
 <div style="margin-top:10px"><button id="close">Cancel</button></div></dialog>
 )PAGE" R"PAGE(<script>{
 const $=i=>document.getElementById(i),el=(t,p={},...k)=>{const e=Object.assign(document.createElement(t),p);e.append(...k);return e};
-const post=(u,b)=>fetch(u,{method:'POST',headers:{'X-Hotload':'1'},body:b}).catch(()=>{});
+const T=location.hash.slice(1),get=u=>fetch(u,{headers:{'X-Hotload':T}}),post=(u,b)=>fetch(u,{method:'POST',headers:{'X-Hotload':T},body:b}).catch(()=>{});
 const cmd=c=>post('/command',c);
 let S={},notes=[],last=-1,drawn='',plugins=null,lost=false;
 const DR={36:'kick',38:'snare',39:'clap',42:'hat',46:'open hat',45:'tom',49:'crash',51:'ride'};
@@ -169,7 +169,7 @@ let ck='';function channels(){const g=S.song||{},k=JSON.stringify(g);if(k===ck)r
  $('channels').replaceChildren(...(g.channels?.length>1?[el('span',{className:'cap',style:'width:100%',textContent:'Channels of '+g.name}),
   ...[0,...g.channels].map(c=>el('button',{textContent:c?c+(c===10?' drums':''):'All',className:c===g.channel?'on':'',onclick:()=>cmd('channel '+(c||'all'))}))]:[]))}
 async function send(list){const into=dropInto()?'&group='+encodeURIComponent(dropInto()):'';
- for(const f of list){const r=await fetch('/midi?name='+encodeURIComponent(f.name)+into,{method:'POST',headers:{'X-Hotload':'1','Content-Type':'audio/midi'},body:f}).catch(()=>null);
+ for(const f of list){const r=await fetch('/midi?name='+encodeURIComponent(f.name)+into,{method:'POST',headers:{'X-Hotload':T,'Content-Type':'audio/midi'},body:f}).catch(()=>null);
  if(!r?.ok){note=f.name+' was not loaded: '+(r?await r.text()||'it is too big':'juce-hotload did not answer');noteT=performance.now()}}}
 let note='',noteT=-1e9;
 $('open').onclick=()=>$('file').click();$('file').onchange=async e=>{await send([...e.target.files]);e.target.value=''};
@@ -209,13 +209,13 @@ function chain(){
  put('cpu-p',S.load);if(S.instrument)put('cpu-i',S.instrument.load);(S.effects||[]).forEach((e,i)=>put('cpu-'+(i+1),e.load));
  const db=S.level>0?20*Math.log10(S.level):-60,h=Math.max(0,Math.min(100,(db+60)/60*100));
  if($('lvl')){$('lvl').style.height=h+'%';$('lvl').style.background=db>-0.5?'var(--bad)':db>-6?'var(--mine)':'var(--ok)'}}
-let front=0;async function pick(f){front=f;$('pwhat').textContent=f?'Choose an installed instrument to play into your effect':'Add an installed effect';$('pick').showModal();$('pq').value='';$('pq').focus();{const j=await(await fetch('/plugins')).json();plugins=j.plugins||j}found()}
+let front=0;async function pick(f){front=f;$('pwhat').textContent=f?'Choose an installed instrument to play into your effect':'Add an installed effect';$('pick').showModal();$('pq').value='';$('pq').focus();{const j=await(await get('/plugins')).json();plugins=j.plugins||j}found()}
 function found(){const q=$('pq').value.toLowerCase();$('found').replaceChildren(...plugins.filter(p=>(!p.kind||p.kind=='unknown'||p.kind==(front?'instrument':'effect'))&&p.name.toLowerCase().includes(q)).map(p=>
  el('button',{onclick:()=>{cmd(front?'instrument '+p.path:`add ${(S.effects?.length||0)+1} ${p.path}`);$('pick').close()}},p.name+' ',el('small',{className:'dim',textContent:p.format}))))}
 $('pq').oninput=()=>plugins&&found();$('close').onclick=()=>$('pick').close();
 
 async function poll(){
- try{const r=await fetch('/state');S=await r.json();if(lost){last=-1;lost=false;drawn='';bk='';dk='';pk=null}
+ try{const r=await get('/state');S=await r.json();if(lost){last=-1;lost=false;drawn='';bk='';dk='';pk=null}
   const t=performance.now();if(last<0)last=S.notes?.at(-1)?.[0]||0;for(const n of S.notes||[])if(n[0]>last){last=n[0];notes.push({t,key:n[1],v:n[2],live:n[3]})}
   $('say').textContent=performance.now()-noteT<8000?note:S.message||'';transport();devices();browser();channels();pads();what();chain();
  }catch{if(!lost){lost=true;$('say').textContent='juce-hotload has stopped. Start it again to continue.'}}

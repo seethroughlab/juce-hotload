@@ -14,6 +14,7 @@
 
 #include "discovery.h"
 #include "grooves.h"
+#include "helper_process.h"
 #include "memory.h"
 
 namespace hotload {
@@ -239,6 +240,16 @@ fs::path library_folder() {
     return (home && *home ? from_utf8(home) : fs::temp_directory_path()) / "Music" / "juce-hotload" / "MIDI";
 }
 
+fs::path bundled_library() {
+    std::error_code ec;
+    if (const char* d = std::getenv("JUCE_HOTLOAD_BUNDLED_MIDI")) return *d && fs::is_directory(from_utf8(d), ec) ? from_utf8(d) : fs::path();
+    if (const char* d = std::getenv("JUCE_HOTLOAD_STATE_DIR"); d && *d) return {};
+    const fs::path here = program_folder();
+    for (const fs::path& p : {here / ".." / "Resources" / "MIDI", here / "MIDI", here / ".." / "MIDI"})
+        if (fs::is_directory(p, ec)) return fs::weakly_canonical(p, ec);
+    return {};
+}
+
 void seed_library() {
     std::error_code ec;
     const fs::path root = library_folder();
@@ -249,6 +260,8 @@ void seed_library() {
         const std::string bytes = midi_bytes(s.tempo, 4, s.channel, s.notes);
         f.write(bytes.data(), std::streamsize(bytes.size()));
     }
+    if (const fs::path from = bundled_library(); !from.empty())
+        fs::copy(from, root, fs::copy_options::recursive | fs::copy_options::skip_existing, ec);
 }
 
 std::string library_id(const fs::path& file) {

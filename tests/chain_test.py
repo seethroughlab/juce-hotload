@@ -324,7 +324,8 @@ def beat(*args, say=(), plugin=SYNTH):
         p.stdin.write(line + "\n")
         p.stdin.flush()
         time.sleep(0.7)
-    with urllib.request.urlopen(url + "state", timeout=5) as r:
+    base, _, token = url.partition("#")
+    with urllib.request.urlopen(urllib.request.Request(base + "state", headers={"X-Hotload": token}), timeout=5) as r:
         state = json.loads(r.read())
     p.stdin.close()
     try:

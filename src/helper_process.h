@@ -51,6 +51,8 @@ private:
 #endif
 };
 
+// The folder this program is in.
+std::filesystem::path program_folder();
 // The helper next to this program (or $JUCE_HOTLOAD_HELPER).
 std::filesystem::path helper_path();
 
