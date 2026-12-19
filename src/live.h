@@ -23,7 +23,9 @@
 
 namespace hotload {
 
-enum class Source { Silence, Sine, Noise, Pulse };
+// What an effect hears when no instrument plays into it. Live is the sound card's input (a microphone or an
+// instrument plugged in); the device listens only while it is chosen.
+enum class Source { Silence, Sine, Noise, Pulse, Live };
 bool parse_source(const std::string& s, Source* out);
 const char* source_name(Source s);
 
@@ -90,6 +92,11 @@ public:
     // The helper the last swap retired, once the audio thread no longer touches it; empty audio otherwise.
     LiveTarget take_retired();
     bool swapping() const;
+    // What an effect hears from the next block. Choosing Live opens the sound card's input (the device is opened
+    // again, so the sound stops for a moment); choosing anything else after Live closes it again. Returns false,
+    // with `error` set and the input as it was, when the input can't be opened. From the control thread.
+    bool set_source(Source s, std::string* error);
+    Source source() const;
     int sample_rate() const;
     std::string device_name() const;
     LiveStats take_stats();

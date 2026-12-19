@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The hardened runtime's exceptions for the engine (Contents/Helpers/juce-hotload), the process that opens the
+     sound card. It loads no plugin code (helper.entitlements is for the process that does). -->
+<plist version="1.0">
+<dict>
+  <!-- Live input: the sound card's input played into an effect, only while the user has chosen it. macOS asks the
+       user first, with the app's NSMicrophoneUsageDescription. -->
+  <key>com.apple.security.device.audio-input</key><true/>
+</dict>
+</plist>

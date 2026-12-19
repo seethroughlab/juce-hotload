@@ -500,6 +500,18 @@ rc, r, err, ev = live([(0.8, "open 1"), (1.2, "open 4")], "--then", GAIN, second
 check("open N", len([w for w in of(ev, "window") if w["of"] == "effect"]) == 2
       and [x["error"] for x in of(ev, "command_error")] == ["no effect 4"], str(of(ev, "window")))
 
+# input: what an effect hears, changed while it plays. Live opens the device again with its input (the null
+# device's input is silence), and anything else closes it again.
+forget()
+rc, r, err, ev = live([(0.5, "input sine"), (2.0, "input live"), (3.5, "input noise"), (4.0, "input bogus")],
+                      plugin=GAIN, seconds=5.5)
+peaks = {round(x.get("t", 0)): x.get("peak", 0) for x in of(ev, "stats")}
+check("input changes what an effect hears", [x["source"] for x in of(ev, "input")] == ["sine", "live", "noise"]
+      and [x["command"] for x in of(ev, "command_error")] == ["input bogus"], f"{of(ev, 'input')} {of(ev, 'command_error')}")
+check("sine, then the input's silence, then noise", abs(peaks.get(2, 0) - 0.125) < 0.01 and peaks.get(3, 1) < 1e-4
+      and 0.05 < peaks.get(5, 0) < 0.15, str(peaks))
+check("and the device opened again without a hitch", rc == 0 and r.get("late", 999) <= LATE_OK, str(r))
+
 # quit (or q) ends play as Ctrl-C does, with the summary.
 t0 = time.monotonic()
 rc, r, err, ev = live([(0.5, "help"), (1.0, "q")], seconds=60)

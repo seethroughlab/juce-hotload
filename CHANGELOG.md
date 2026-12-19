@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Live input for effects.** An effect can hear your microphone or an instrument plugged into the sound card,
+  as well as the test signals. Choose it on the first card of the chain, or type `input live`; the sound card's
+  input is opened only while it is chosen, and macOS asks for permission the first time. The test signals can now
+  be switched while it plays too.
+
 ## 0.1.1 (2026-12-19)
 
 - **Plugins with more than one output or input bus no longer crash** (Sonic Charge Microtonic, for one, with its

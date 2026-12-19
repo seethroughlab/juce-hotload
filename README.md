@@ -50,7 +50,9 @@ computer only.
   crashed plugin is reported, while the app keeps running. An instrument plays a looping pattern (`chord`, `arp`,
   `bass`, `climb` across the whole range, `hit` on every beat, or for drum plugins `drums`, a two-bar groove on
   General MIDI drum notes, and `kit`, every GM drum note in turn), with tempo and position for plugins that sync
-  to the host. An effect gets a test signal (`pulse` on every beat, `sine`, `noise`).
+  to the host. An effect gets a test signal (`pulse` on every beat, `sine`, `noise`), or **live input**: your microphone or an
+  instrument plugged into the sound card, opened only while you choose it. Switch between them while it plays (the
+  buttons on the first card, or `input live`).
 - **Has a library of drum grooves.** Two dozen of them, from sparse to dense, straight to swung, in 3, 4, 5 and 7,
   all on eight core GM drum notes (`juce-hotload grooves` lists them). Start on one with `--pattern broken`, then
   type while it plays, each followed by Enter: `]` next, `[` previous, `groove waltz`, `tempo 140` (kept for every
@@ -191,7 +193,6 @@ so they need no third-party plugin and no sound card (the window tests open real
 
 ## Not yet
 
-- Audio input for effects (they hear a test signal, or an instrument you choose).
 - Pitch bend, mod wheel and other controllers from a MIDI keyboard: only notes for now.
 - Projucer projects: CMake ones only.
 - Audio Units: VST3 and CLAP only.

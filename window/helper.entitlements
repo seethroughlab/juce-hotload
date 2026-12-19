@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- The hardened runtime's exceptions, for juce-hotload-helper only: it is the one process that loads plugin code.
-     The app and the engine take none. The same set Antiphon Studio measured for its plugin host. -->
+     The app takes none; the engine only live input (engine.entitlements). The same set Antiphon Studio measured for its plugin host. -->
 <plist version="1.0">
 <dict>
   <!-- Load VST3 / CLAP plugins signed by other developers, or not signed at all (a build of your own). -->

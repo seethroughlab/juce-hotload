@@ -50,7 +50,8 @@ cp THIRD_PARTY_NOTICES.md "$APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
 step "sign (inside out, hardened runtime, secure timestamp)"
 codesign --force --timestamp --options runtime --entitlements window/helper.entitlements \
          --sign "$IDENTITY" "$APP/Contents/Helpers/juce-hotload-helper"
-codesign --force --timestamp --options runtime --sign "$IDENTITY" "$APP/Contents/Helpers/juce-hotload"
+codesign --force --timestamp --options runtime --entitlements window/engine.entitlements \
+         --sign "$IDENTITY" "$APP/Contents/Helpers/juce-hotload"
 codesign --force --timestamp --options runtime --sign "$IDENTITY" "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
 

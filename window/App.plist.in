@@ -11,7 +11,7 @@
 <key>LSMinimumSystemVersion</key><string>${CMAKE_OSX_DEPLOYMENT_TARGET}</string>
 <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
 <key>NSHighResolutionCapable</key><true/>
-<key>NSMicrophoneUsageDescription</key><string>A plugin you are playing asked to use the microphone.</string>
+<key>NSMicrophoneUsageDescription</key><string>To play your microphone or instrument into your effect when you choose Live input, or because a plugin you are playing asked to use the microphone.</string>
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
 <key>CFBundleDocumentTypes</key><array>
 <dict><key>CFBundleTypeName</key><string>Plugin project</string><key>CFBundleTypeRole</key><string>Viewer</string>
