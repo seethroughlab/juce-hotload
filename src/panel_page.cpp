@@ -209,8 +209,8 @@ function chain(){
  put('cpu-p',S.load);if(S.instrument)put('cpu-i',S.instrument.load);(S.effects||[]).forEach((e,i)=>put('cpu-'+(i+1),e.load));
  const db=S.level>0?20*Math.log10(S.level):-60,h=Math.max(0,Math.min(100,(db+60)/60*100));
  if($('lvl')){$('lvl').style.height=h+'%';$('lvl').style.background=db>-0.5?'var(--bad)':db>-6?'var(--mine)':'var(--ok)'}}
-let front=0;async function pick(f){front=f;$('pwhat').textContent=f?'Choose an installed instrument to play into your effect':'Add an installed effect';$('pick').showModal();$('pq').value='';$('pq').focus();if(!plugins)plugins=await(await fetch('/plugins')).json();found()}
-function found(){const q=$('pq').value.toLowerCase();$('found').replaceChildren(...plugins.filter(p=>p.name.toLowerCase().includes(q)).map(p=>
+let front=0;async function pick(f){front=f;$('pwhat').textContent=f?'Choose an installed instrument to play into your effect':'Add an installed effect';$('pick').showModal();$('pq').value='';$('pq').focus();{const j=await(await fetch('/plugins')).json();plugins=j.plugins||j}found()}
+function found(){const q=$('pq').value.toLowerCase();$('found').replaceChildren(...plugins.filter(p=>(!p.kind||p.kind=='unknown'||p.kind==(front?'instrument':'effect'))&&p.name.toLowerCase().includes(q)).map(p=>
  el('button',{onclick:()=>{cmd(front?'instrument '+p.path:`add ${(S.effects?.length||0)+1} ${p.path}`);$('pick').close()}},p.name+' ',el('small',{className:'dim',textContent:p.format}))))}
 $('pq').oninput=()=>plugins&&found();$('close').onclick=()=>$('pick').close();
 

@@ -342,6 +342,92 @@ int main() {
             e.x = 20;
             e.y = panel.search_rect().y + 38 + 6;   // the first folder, Bass
             CHECK(panel.pointer_down(e) && panel.drop_into() == "Bass");
+
+            // The Plugins side: effects by category, a double-click adds one, Return the next, a drag places one.
+            const nlohmann::json plugs = {
+                { "scanning", false }, { "left", 0 },
+                { "plugins", {
+                    { { "path", "/p/Alpha Verb.vst3" }, { "format", "VST3" }, { "name", "Alpha Verb" }, { "vendor", "A" }, { "kind", "effect" }, { "category", "Reverb" } },
+                    { { "path", "/p/Beta Delay.clap" }, { "format", "CLAP" }, { "name", "Beta Delay" }, { "vendor", "B" }, { "kind", "effect" }, { "category", "Delay" } },
+                    { { "path", "/p/Beta Delay.vst3" }, { "format", "VST3" }, { "name", "Beta Delay" }, { "vendor", "B" }, { "kind", "effect" }, { "category", "Other" } },
+                    { { "path", "/p/Gamma.vst3" }, { "format", "VST3" }, { "name", "Gamma" }, { "vendor", "" }, { "kind", "unknown" }, { "category", "Other" } },
+                    { { "path", "/p/Synth.vst3" }, { "format", "VST3" }, { "name", "Synth" }, { "vendor", "S" }, { "kind", "instrument" }, { "category", "Synth" } } } } };
+            panel.set_plugins(plugs.dump());
+            CHECK(!panel.plugins_scanning());
+            nlohmann::json saved;
+            panel.save_prefs = [&](const nlohmann::json& j) { saved = j; };
+            auto redraw = [&] {
+                r.begin(c.ctx, 1240, 800);
+                panel.draw(r, 1240, 800);
+                r.end();
+            };
+            redraw();
+            e.x = 213;
+            e.y = 52 + 24;   // the Plugins switch, beside Library
+            CHECK(panel.pointer_down(e) && panel.plugins_side());
+            CHECK(panel.search_placeholder() == "Search effects");
+            redraw();
+            const float first = panel.search_rect().y + 28 + 8 + 32 + 14;   // under Effects | Instruments
+            e.x = 129 + 20;
+            e.y = first;
+            e.clicks = 2;
+            CHECK(panel.pointer_down(e) && sent.back() == "add 3 /p/Alpha Verb.vst3");
+            redraw();
+            gui::KeyEvent kd;
+            kd.key = gui::Key::Down;
+            CHECK(panel.key_down(kd));
+            kd.key = gui::Key::Return;
+            CHECK(panel.key_down(kd) && sent.back() == "add 3 /p/Beta Delay.vst3");   // the VST3 of the two
+            CHECK(saved["recent"].size() == 2 && saved["recent"][0] == "/p/Beta Delay.vst3");
+            redraw();
+            // Dragged to the chain's left end: first in the chain.
+            e.clicks = 1;
+            e.y = first + 56;   // Gamma, not read yet: with the effects
+            CHECK(panel.pointer_down(e));
+            gui::PointerEvent m = e;
+            m.x = 320;
+            m.y = 650;
+            CHECK(panel.pointer_drag(m));
+            CHECK(panel.pointer_up(m) && sent.back() == "add 1 /p/Gamma.vst3");
+            // Instruments, to play into the effect.
+            e.x = 213;
+            e.y = panel.search_rect().y + 28 + 8 + 12;
+            CHECK(panel.pointer_down(e) && panel.search_placeholder() == "Search instruments");
+            redraw();
+            e.x = 129 + 20;
+            e.y = first;
+            e.clicks = 2;
+            CHECK(panel.pointer_down(e) && sent.back() == "instrument /p/Synth.vst3");
+            e.clicks = 1;
+            if (const char* path = std::getenv("JUCE_HOTLOAD_PANEL_PLUGINS")) {
+                e.x = 213;
+                e.y = panel.search_rect().y + 28 + 8 + 12;
+                hotload::ui::Panel shown;
+                shown.set_state(sample_state(1));
+                shown.set_plugins(plugs.dump());
+                shown.set_prefs({ { "starred", { "/p/Beta Delay.vst3" } }, { "recent", { "/p/Alpha Verb.vst3" } } });
+                Canvas c3(1240, 800, 2);
+                r.begin(c3.ctx, 1240, 800);
+                shown.draw(r, 1240, 800);
+                r.end();
+                gui::PointerEvent pe;
+                pe.x = 213;
+                pe.y = 52 + 24;
+                shown.pointer_down(pe);
+                r.begin(c3.ctx, 1240, 800);
+                shown.draw(r, 1240, 800);
+                r.end();
+                pe.x = 20;
+                pe.y = shown.search_rect().y + 28 + 8 + 32 + 14 + 28 * 5;   // Everything, the sixth category
+                shown.pointer_down(pe);
+                pe.x = 129 + 20;
+                pe.y = shown.search_rect().y + 28 + 8 + 32 + 14 + 28;   // Beta Delay
+                shown.pointer_down(pe);
+                r.begin(c3.ctx, 1240, 800);
+                shown.draw(r, 1240, 800);
+                r.end();
+                CHECK(c3.save(path));
+            }
             if (const char* path = std::getenv("JUCE_HOTLOAD_PANEL")) {
                 Canvas c2(1240, 800, 2);
                 r.begin(c2.ctx, 1240, 800);

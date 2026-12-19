@@ -50,6 +50,7 @@
 #include "midi_in.h"
 #include "panel.h"
 #include "pattern.h"
+#include "plugin_index.h"
 #include "session.h"
 #include "watch.h"
 
@@ -108,13 +109,16 @@ void usage() {
                  "    inputs (for effects): silence, sine, noise, pulse\n"
                  "    while it plays, type help and Enter for the commands: the groove, the tempo, the effects\n"
                  "  juce-hotload grooves\n"
-                 "    lists the drum grooves\n";
+                 "    lists the drum grooves\n"
+                 "  juce-hotload plugins [--json]\n"
+                 "    lists the installed plugins by kind and category (reading the new ones first)\n";
 }
 
 bool parse(int argc, char** argv, Options* o) {
     if (argc < 2) return false;
     o->command = argv[1];
-    if (o->command != "targets" && o->command != "watch" && o->command != "play" && o->command != "grooves")
+    if (o->command != "targets" && o->command != "watch" && o->command != "play" && o->command != "grooves" &&
+        o->command != "plugins")
         return false;
     bool have_dir = false;
     for (int i = 2; i < argc; ++i) {
@@ -998,6 +1002,8 @@ int cmd_play(Options o) {
         st["notes"] = notes;
         panel.publish(st.dump(-1, ' ', false, json::error_handler_t::replace));
     };
+    // Read when the controls first ask for the plugins, not at every start (tests start many sessions).
+    PluginIndex plugin_index(plugin_index_file(), helper_path());
     if (o.panel) {
         const bool up = panel.start(
             o.panel_port,
@@ -1010,12 +1016,9 @@ int cmd_play(Options o) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(120));
                 hands.note(false, key, 0);
             },
-            [] {
-                json list = json::array();
-                for (const auto& p : list_installed())
-                    list.push_back({{"name", utf8(p.stem())}, {"path", utf8(p)},
-                                    {"format", p.extension() == ".clap" ? "CLAP" : "VST3"}});
-                return list.dump(-1, ' ', false, json::error_handler_t::replace);
+            [&plugin_index] {
+                plugin_index.start();
+                return plugin_index.to_json().dump(-1, ' ', false, json::error_handler_t::replace);
             },
             [](std::string name, std::string group, std::string bytes) {
                 std::string error;
@@ -1212,6 +1215,30 @@ int main(int argc, char** argv) {
     }
     if (o.command == "grooves") {
         std::cout << GrooveControl::list() << std::endl;
+        return 0;
+    }
+    if (o.command == "plugins") {
+        PluginIndex index(plugin_index_file(), helper_path());
+        index.start();
+        json j;
+        do {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            j = index.to_json();
+        } while (j["scanning"].get<bool>());
+        if (o.as_json) {
+            std::cout << j["plugins"].dump(-1, ' ', false, json::error_handler_t::replace) << std::endl;
+            return 0;
+        }
+        for (const char* kind : {"effect", "instrument", "unknown"}) {
+            bool header = false;
+            for (const auto& p : j["plugins"]) {
+                if (p["kind"] != kind) continue;
+                if (!header) std::cout << (header = true, std::string(kind) == "unknown" ? "Could not be read" : std::string(kind) + "s") << ":\n";
+                std::cout << "  " << p["name"].get<std::string>() << "  (" << p["format"].get<std::string>()
+                          << (p["vendor"].get<std::string>().empty() ? "" : ", " + p["vendor"].get<std::string>())
+                          << ")  " << (std::string(kind) == "unknown" ? p.value("error", std::string()) : p["category"].get<std::string>()) << "\n";
+            }
+        }
         return 0;
     }
     if (o.command == "play") return cmd_play(o);

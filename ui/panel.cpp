@@ -194,6 +194,9 @@ std::string Panel::key_at(float x, float y) const {
 
 bool Panel::pointer_down(const stl::gui::PointerEvent& e) {
     if (e.button != stl::gui::Button::Left) return false;
+    ev_ = e;
+    drag_path_.clear();
+    dragging_ = false;
     for (auto it = hits_.rbegin(); it != hits_.rend(); ++it)
         if (stl::gui::hit(it->r, e.x, e.y)) {
             if (it->act) {
@@ -211,6 +214,24 @@ bool Panel::pointer_move(const stl::gui::PointerEvent& e) {
     std::string k = key_at(e.x, e.y);
     if (k == hover_) return false;
     hover_ = std::move(k);
+    return true;
+}
+
+bool Panel::pointer_drag(const stl::gui::PointerEvent& e) {
+    if (drag_path_.empty()) return false;
+    mx_ = e.x;
+    my_ = e.y;
+    if (!dragging_ && std::hypot(e.x - drag_x0_, e.y - drag_y0_) > 4.f) dragging_ = true;
+    return dragging_;
+}
+
+bool Panel::pointer_up(const stl::gui::PointerEvent& e) {
+    const bool was = dragging_;
+    const std::string path = drag_path_;
+    dragging_ = false;
+    drag_path_.clear();
+    if (!was) return false;
+    if (stl::gui::hit(chain_area_, e.x, e.y)) use_plugin(path, instruments_ ? -1 : drop_index(e.x));
     return true;
 }
 
@@ -236,6 +257,24 @@ bool Panel::scroll(const stl::gui::ScrollEvent& e) {
 }
 
 bool Panel::key_down(const stl::gui::KeyEvent& e) {
+    if (plugins_side_ && !pitem_paths_.empty() &&
+        (e.key == stl::gui::Key::Up || e.key == stl::gui::Key::Down || e.key == stl::gui::Key::Return)) {
+        const auto it = std::find(pitem_paths_.begin(), pitem_paths_.end(), psel_);
+        int i = it == pitem_paths_.end() ? -1 : static_cast<int>(it - pitem_paths_.begin());
+        if (e.key == stl::gui::Key::Return) {
+            if (i >= 0) use_plugin(psel_);
+            return true;
+        }
+        i = e.key == stl::gui::Key::Up ? std::max(0, i - 1) : std::min(static_cast<int>(pitem_paths_.size()) - 1, i + 1);
+        psel_ = pitem_paths_[i];
+        list_reveal(pitems_r_, pitem_rows_, pitems_, i);
+        return true;
+    }
+    if (e.key == stl::gui::Key::Escape && dragging_) {
+        dragging_ = false;
+        drag_path_.clear();
+        return true;
+    }
     if (e.key == stl::gui::Key::Space && !e.repeat && !e.mods.cmd && command) {
         command(truthy(at(S_, "paused")) ? "play" : "pause");
         return true;
@@ -244,6 +283,7 @@ bool Panel::key_down(const stl::gui::KeyEvent& e) {
 }
 
 stl::gui::Cursor Panel::cursor() const {
+    if (dragging_) return stl::gui::Cursor::Arrow;
     return hover_.empty() ? stl::gui::Cursor::Arrow : stl::gui::Cursor::Hand;
 }
 
@@ -270,6 +310,7 @@ void Panel::draw(Renderer2D& r, float w, float h) {
     draw_notes(r, { main_x, bar_h_, w - main_x, std::max(0.f, h - foot - chain_h - bar_h_) });
     draw_chain(r, { main_x, h - foot - chain_h, w - main_x, chain_h });
     draw_footer(r, w, h, foot);
+    draw_drag(r);
     if (mx_ >= 0.f) hover_ = key_at(mx_, my_);
 }
 
@@ -384,9 +425,24 @@ void Panel::draw_browser(Renderer2D& r, float top, float bottom) {
     const stl::gui::Theme& s = stl::gui::theme();
     r.draw_rect(0, top, kSide, bottom - top, s.panel[0], s.panel[1], s.panel[2], 1.f);
     r.draw_rect(kSide, top, 1, bottom - top, s.line[0], s.line[1], s.line[2], 1.f);
+    // Library or Plugins.
+    {
+        const float bw = (kSide - 24) / 2;
+        const Rect lb{ 10, top + 10, bw, 28 }, pb{ 14 + bw, top + 10, bw, 28 };
+        text_button(r, lb, "Library", !plugins_side_, hot("side:lib"));
+        add(lb, "side:lib", [this] {
+            if (!plugins_side_) return;
+            plugins_side_ = false;
+            if (!q_.empty() && clear_search) clear_search();
+            q_.clear();
+        });
+        text_button(r, pb, "Plugins", plugins_side_, hot("side:plug"));
+        add(pb, "side:plug", [this] { if (!plugins_side_) open_plugins(instruments_ && hosts_effect()); });
+    }
     // The search field is the window's (search_rect()); its well is drawn here.
     const Rect q = search_rect();
     stl::gui::recess(r, q, true);
+    if (plugins_side_) return draw_plugins(r, top, bottom);
 
     const json& L = at(S_, "library");
     const std::string playing = str(at(S_, "playing"));
@@ -462,7 +518,7 @@ void Panel::draw_browser(Renderer2D& r, float top, float bottom) {
     }
 
     // The folders, and the genres of the one chosen.
-    const float list_top = top + 48;
+    const float list_top = q.y + q.h + 10;
     cats_r_ = { 0, list_top, 128, foot_y - list_top };
     r.draw_rect(128, list_top, 1, foot_y - list_top, s.line_soft[0], s.line_soft[1], s.line_soft[2], 1.f);
     cat_rows_.clear();
@@ -558,6 +614,284 @@ void Panel::draw_browser(Renderer2D& r, float top, float bottom) {
             y += rh;
         }
     }
+}
+
+// ---- the Plugins side -----------------------------------------------------------------------------------------------
+
+namespace {
+
+const char* const kEffectCats[] = { "Reverb", "Delay", "Dynamics", "EQ & filter", "Distortion", "Modulation",
+                                    "Pitch", "Stereo & utility", "Multi-effect", "Other" };
+const char* const kInstrumentCats[] = { "Synth", "Drums", "Sampler", "Keys", "Other" };
+const char* const kStar = "\xE2\x98\x85";   // ★
+
+}   // namespace
+
+void Panel::set_plugins(const std::string& json_text) {
+    const json j = json::parse(json_text, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) return;
+    have_plugins_ = true;
+    scanning_ = truthy(at(j, "scanning"));
+    left_ = static_cast<int>(num(at(j, "left")));
+    std::vector<PluginItem> all;
+    for (const json& x : at(j, "plugins")) {
+        PluginItem p{ str(at(x, "path")), str(at(x, "format")), str(at(x, "name")),   str(at(x, "vendor")),
+                      str(at(x, "kind")), str(at(x, "category")), str(at(x, "error")) };
+        if (p.path.empty()) continue;
+        // One row for a plugin installed as both VST3 and CLAP: the VST3, as the engine prefers, with the more
+        // telling category of the two.
+        auto same = std::find_if(all.begin(), all.end(), [&](const PluginItem& q) {
+            return lower(q.name) == lower(p.name) && q.kind == p.kind && q.format != p.format;
+        });
+        if (same == all.end()) {
+            all.push_back(std::move(p));
+            continue;
+        }
+        const std::string cat = same->category == "Other" ? p.category : same->category;
+        if (p.format == "VST3") *same = p;
+        same->category = cat;
+    }
+    plugins_ = std::move(all);
+}
+
+void Panel::set_prefs(const json& prefs) {
+    starred_.clear();
+    recent_.clear();
+    for (const json& x : at(prefs, "starred"))
+        if (x.is_string()) starred_.push_back(x.get<std::string>());
+    for (const json& x : at(prefs, "recent"))
+        if (x.is_string()) recent_.push_back(x.get<std::string>());
+}
+
+json Panel::prefs() const { return { { "starred", starred_ }, { "recent", recent_ } }; }
+
+bool Panel::hosts_effect() const {
+    const json& p = at(S_, "plugin");
+    return truthy(p) && !truthy(at(p, "instrument")) && num(at(p, "inputs")) > 0;
+}
+
+void Panel::open_plugins(bool instruments) {
+    const bool was = plugins_side_ && instruments_ == instruments;
+    plugins_side_ = true;
+    instruments_ = instruments;
+    if (!was) {
+        if (!q_.empty() && clear_search) clear_search();
+        q_.clear();
+        pcat_ = !instruments && !recent_.empty() ? "Recent" : "Everything";
+        pitems_.scroll = 0.f;
+    }
+    if (focus_search) focus_search();
+}
+
+void Panel::use_plugin(const std::string& path, int at_) {
+    if (path.empty() || !command) return;
+    if (instruments_) {
+        command("instrument " + path);
+    } else {
+        const json& fx = at(S_, "effects");
+        const int n = fx.is_array() ? static_cast<int>(fx.size()) : 0;
+        command("add " + std::to_string((at_ < 0 || at_ > n ? n : at_) + 1) + " " + path);
+        recent_.erase(std::remove(recent_.begin(), recent_.end(), path), recent_.end());
+        recent_.insert(recent_.begin(), path);
+        if (recent_.size() > 8) recent_.resize(8);
+        if (save_prefs) save_prefs(prefs());
+    }
+}
+
+int Panel::drop_index(float x) const {
+    int i = 0;
+    for (const Rect& b : fx_rects_)
+        if (b.x + b.w * 0.5f < x) ++i;
+    return i;
+}
+
+void Panel::draw_plugins(Renderer2D& r, float top, float bottom) {
+    const stl::gui::Theme& s = stl::gui::theme();
+    const Rect q = search_rect();
+    float y = q.y + q.h + 8;
+    if (!hosts_effect()) instruments_ = false;
+    const std::string want = instruments_ ? "instrument" : "effect";
+
+    // Effects or instruments (instruments only when the plugin is an effect, to play into it).
+    if (hosts_effect()) {
+        const float bw = (kSide - 24) / 2;
+        const Rect eb{ 10, y, bw, 24 }, ib{ 14 + bw, y, bw, 24 };
+        text_button(r, eb, "Effects", !instruments_, hot("kind:fx"));
+        add(eb, "kind:fx", [this] { if (instruments_) open_plugins(false); });
+        text_button(r, ib, "Instruments", instruments_, hot("kind:inst"));
+        add(ib, "kind:inst", [this] { if (!instruments_) open_plugins(true); });
+        y += 32;
+    }
+
+    // The foot: the plugin chosen, and what to do with it.
+    const float foot_h = 86.f, foot_y = bottom - foot_h;
+    r.draw_rect(0, foot_y, kSide, 1, s.line_soft[0], s.line_soft[1], s.line_soft[2], 1.f);
+    const PluginItem* sel = nullptr;
+    for (const auto& p : plugins_)
+        if (p.path == psel_) sel = &p;
+    std::string about;
+    if (!have_plugins_) about = "Finding your plugins\xE2\x80\xA6";
+    else if (sel && !sel->error.empty()) about = sel->name + " could not be read: " + sel->error;
+    else if (sel) about = sel->name + (sel->vendor.empty() ? "" : kDot + sel->vendor) + kDot + sel->format;
+    else if (scanning_) about = "Reading your plugins: " + std::to_string(left_) + " left\xE2\x80\xA6";
+    else about = instruments_ ? "Choose an instrument to play into your effect." :
+                                "Double-click an effect to add it, or drag it to a place in the chain.";
+    r.draw_text_wrapped(10, foot_y + 9, fit_text(r, about, (kSide - 20) * 2.f, s.fs_label).c_str(), kSide - 20,
+                        s.body[0], s.body[1], s.body[2], 1.f, s.fs_label);
+    {
+        const float sw = 74.f, bw = kSide - 26 - sw;
+        const Rect ab{ 10, foot_y + foot_h - 40, bw, 30 }, sb{ 16 + bw, foot_y + foot_h - 40, sw, 30 };
+        const bool ok = sel && sel->error.empty();
+        text_button(r, ab, instruments_ ? "Play into your effect" : "Add to the chain", false, ok && hot("padd"), !ok);
+        if (ok) add(ab, "padd", [this] { use_plugin(psel_); });
+        const bool starred = sel && std::find(starred_.begin(), starred_.end(), sel->path) != starred_.end();
+        text_button(r, sb, starred ? "Starred" : "Star", starred, sel && hot("pstar"), !sel);
+        if (sel)
+            add(sb, "pstar", [this, starred] {
+                if (starred) starred_.erase(std::remove(starred_.begin(), starred_.end(), psel_), starred_.end());
+                else starred_.push_back(psel_);
+                if (save_prefs) save_prefs(prefs());
+            });
+    }
+
+    // The plugins of this kind; those not read yet (or that could not be) are with the effects.
+    std::vector<const PluginItem*> mine;
+    for (const auto& p : plugins_)
+        if (p.kind == want || (!instruments_ && p.kind != "instrument")) mine.push_back(&p);
+    auto in = [](const std::vector<std::string>& v, const std::string& x) { return std::find(v.begin(), v.end(), x) != v.end(); };
+    auto count = [&](const std::string& cat) {
+        int n = 0;
+        for (const PluginItem* p : mine)
+            if (cat == "Everything" || (cat == "Recent" ? in(recent_, p->path) : cat == "Starred" ? in(starred_, p->path)
+                                                                                                 : p->category == cat))
+                ++n;
+        return n;
+    };
+
+    // The categories.
+    const float list_top = y;
+    pcats_r_ = { 0, list_top, 128, foot_y - list_top };
+    r.draw_rect(128, list_top, 1, foot_y - list_top, s.line_soft[0], s.line_soft[1], s.line_soft[2], 1.f);
+    std::vector<std::string> cats;
+    if (!instruments_) cats.push_back("Recent");
+    cats.push_back("Starred");
+    if (instruments_)
+        for (const char* c : kInstrumentCats) cats.push_back(c);
+    else
+        for (const char* c : kEffectCats) cats.push_back(c);
+    cats.push_back("Everything");
+    if (std::find(cats.begin(), cats.end(), pcat_) == cats.end()) pcat_ = "Everything";
+    pcat_rows_.clear();
+    std::vector<std::string> shown;
+    for (const auto& c : cats) {
+        const int n = count(c);
+        if (n == 0 && c != "Recent" && c != "Starred" && c != "Everything") continue;
+        pcat_rows_.push_back({ "", c, "", std::to_string(n), 0, c == pcat_ && q_.empty(), s.accent });
+        shown.push_back(c);
+    }
+    ListState cst = pcats_;
+    for (size_t i = 0; i < shown.size(); ++i)
+        if (hot("pcat:" + std::to_string(i))) cst.hot = static_cast<int>(i);
+    list(r, pcats_r_, pcat_rows_, cst);
+    {
+        float ry = pcats_r_.y - pcats_.scroll;
+        for (size_t i = 0; i < shown.size(); ++i) {
+            const float rh = list_row_h(pcat_rows_[i]);
+            const float y0 = std::max(ry, pcats_r_.y), y1 = std::min(ry + rh, pcats_r_.y + pcats_r_.h);
+            if (y1 > y0)
+                add({ 0, y0, 128, y1 - y0 }, "pcat:" + std::to_string(i), [this, c = shown[i]] {
+                    pcat_ = c;
+                    pitems_.scroll = 0.f;
+                    if (!q_.empty() && clear_search) clear_search();
+                    q_.clear();
+                });
+            ry += rh;
+        }
+    }
+
+    // The plugins in it, or those that match the search.
+    const float list_x = 129.f, list_w = kSide - list_x;
+    pitems_r_ = { list_x, list_top, list_w, foot_y - list_top };
+    pitem_rows_.clear();
+    pitem_paths_.clear();
+    const std::string ql = lower(q_);
+    std::vector<const PluginItem*> rows;
+    if (!ql.empty()) {
+        for (const PluginItem* p : mine)
+            if (contains(p->name, ql) || contains(p->vendor, ql) || contains(p->category, ql)) rows.push_back(p);
+    } else if (pcat_ == "Recent") {
+        for (const auto& path : recent_)
+            for (const PluginItem* p : mine)
+                if (p->path == path) rows.push_back(p);
+    } else {
+        for (const PluginItem* p : mine)
+            if (pcat_ == "Everything" || (pcat_ == "Starred" ? in(starred_, p->path) : p->category == pcat_))
+                rows.push_back(p);
+    }
+    for (const PluginItem* p : rows) {
+        const bool star = in(starred_, p->path);
+        pitem_rows_.push_back({ star ? kStar : "", p->name, "", !p->error.empty() ? "!" : p->kind == "unknown" ? "\xE2\x80\xA6" : "",
+                                0, p->path == psel_, s.accent });
+        pitem_paths_.push_back(p->path);
+    }
+    if (pitem_rows_.empty()) {
+        const std::string msg = !ql.empty()            ? "Nothing matches."
+                                : pcat_ == "Recent"    ? "The effects you add show here."
+                                : pcat_ == "Starred"   ? "Choose a plugin and press Star to keep it here."
+                                : !have_plugins_       ? ""
+                                                       : "None.";
+        r.draw_text_wrapped(pitems_r_.x + 10, pitems_r_.y + 8, msg.c_str(), pitems_r_.w - 20, s.dim[0], s.dim[1],
+                            s.dim[2], 1.f, s.fs_label);
+    }
+    ListState st = pitems_;
+    for (size_t i = 0; i < pitem_rows_.size(); ++i)
+        if (hot("pitem:" + std::to_string(i))) st.hot = static_cast<int>(i);
+    list(r, pitems_r_, pitem_rows_, st);
+    {
+        float ry = pitems_r_.y - pitems_.scroll;
+        for (size_t i = 0; i < pitem_rows_.size(); ++i) {
+            const float rh = list_row_h(pitem_rows_[i]);
+            const float y0 = std::max(ry, pitems_r_.y), y1 = std::min(ry + rh, pitems_r_.y + pitems_r_.h);
+            if (y1 > y0)
+                add({ list_x, y0, list_w, y1 - y0 }, "pitem:" + std::to_string(i), [this, path = pitem_paths_[i]] {
+                    psel_ = path;
+                    if (ev_.clicks == 2) {
+                        use_plugin(path);
+                        return;
+                    }
+                    drag_path_ = path;   // a drag from here takes it to the chain
+                    drag_x0_ = ev_.x;
+                    drag_y0_ = ev_.y;
+                });
+            ry += rh;
+        }
+    }
+    (void)top;
+}
+
+void Panel::draw_drag(Renderer2D& r) {
+    if (!dragging_) return;
+    const stl::gui::Theme& s = stl::gui::theme();
+    std::string name;
+    for (const auto& p : plugins_)
+        if (p.path == drag_path_) name = p.name;
+    // Where it would go: between two effects, or as the instrument.
+    if (stl::gui::hit(chain_area_, mx_, my_)) {
+        if (instruments_) {
+            r.draw_rect_outline(chain_r_.x, chain_r_.y, chain_r_.w, chain_r_.h, 2.f, s.accent[0], s.accent[1],
+                                s.accent[2], 1.f);
+        } else {
+            const int i = drop_index(mx_);
+            const float x = i < static_cast<int>(fx_rects_.size()) ? fx_rects_[i].x - 4.f
+                            : fx_rects_.empty()                    ? plugin_rect_.x + plugin_rect_.w + 2.f
+                                                                   : fx_rects_.back().x + fx_rects_.back().w + 2.f;
+            r.draw_rect(x, chain_r_.y, 3.f, chain_r_.h, s.accent[0], s.accent[1], s.accent[2], 1.f);
+        }
+    }
+    const float w = r.text_width(name.c_str(), s.fs_body) + 20.f;
+    r.draw_rect(mx_ + 10, my_ - 14, w, 28, s.card_hi[0], s.card_hi[1], s.card_hi[2], 0.95f);
+    r.draw_rect_outline(mx_ + 10, my_ - 14, w, 28, 1.f, s.accent[0], s.accent[1], s.accent[2], 1.f);
+    text(r, mx_ + 20, my_ - 14 + (28 - 15.f * s.fs_body) * 0.5f, name, s.text, s.fs_body);
 }
 
 void Panel::draw_notes(Renderer2D& r, Rect a) {
@@ -664,13 +998,13 @@ void Panel::draw_chain(Renderer2D& r, Rect a) {
                     failed ? "Crashed or hung: silent" : "Plays into your effect",
                     failed ? CardStatus::Failed : CardStatus::On, false, failed,
                     static_cast<float>(num(at(I, "load"))), { { { "Open" }, { "Change" }, { "Remove" } } } };
-        it.acts = { { cmd("instrument open"), [this, a] { if (pick_plugin) pick_plugin(true, a); }, cmd("instrument off") } };
+        it.acts = { { cmd("instrument open"), [this] { open_plugins(true); }, cmd("instrument off") } };
         items.push_back(std::move(it));
     } else if (effect) {
         Item it;
         it.slot = true;
         it.slot_label = "+ Add instrument";
-        it.slot_act = [this, a] { if (pick_plugin) pick_plugin(true, a); };
+        it.slot_act = [this] { open_plugins(true); };
         items.push_back(std::move(it));
     }
     {
@@ -703,7 +1037,7 @@ void Panel::draw_chain(Renderer2D& r, Rect a) {
         Item it;
         it.slot = true;
         it.slot_label = "+ Add effect";
-        it.slot_act = [this, a] { if (pick_plugin) pick_plugin(false, a); };
+        it.slot_act = [this] { open_plugins(false); };
         items.push_back(std::move(it));
     }
 
@@ -717,6 +1051,11 @@ void Panel::draw_chain(Renderer2D& r, Rect a) {
     for (float cw : widths) chain_content_ += cw + 6.f;
     chain_scroll_ = std::clamp(chain_scroll_, 0.f, std::max(0.f, chain_content_ - chain_r_.w));
     const auto at_ = chain_layout(chain_r_, widths, 6.f, chain_scroll_);
+    chain_area_ = a;
+    fx_rects_.clear();
+    const size_t first_fx = items.size() - 1 - nfx;   // the effects come last, before the slot
+    for (size_t i = first_fx; i < first_fx + nfx; ++i) fx_rects_.push_back(at_[i]);
+    plugin_rect_ = at_[first_fx - 1];
     r.push_clip_rect(chain_r_.x, chain_r_.y - 1, chain_r_.w, chain_r_.h + 2);
     for (size_t i = 0; i < items.size(); ++i) {
         const Item& it = items[i];

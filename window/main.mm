@@ -46,11 +46,13 @@ if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$(
 // The controls' view: the panel drawn by the GUI base, a search field over it, and MIDI files dropped on it.
 @interface PanelView : STLGuiView
 @property(copy) void (^dropped)(NSArray<NSURL*>*);
+@property(copy) void (^clicked)(void);   // after the panel has handled a click (it may have changed side)
 @end
 @implementation PanelView
 - (void)mouseDown:(NSEvent*)e {
     [self.window makeFirstResponder:self];   // Space plays and pauses
     [super mouseDown:e];
+    if (self.clicked) self.clicked();
 }
 - (NSArray<NSURL*>*)midiIn:(id<NSDraggingInfo>)info {
     NSArray<NSURL*>* urls = [info.draggingPasteboard readObjectsForClasses:@[NSURL.class]
@@ -366,6 +368,7 @@ if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$(
     self.window.contentView = self.view;
     [self.window makeFirstResponder:self.view];
     [self poll:++self.polls];
+    [self fetchPlugins:self.polls];
 }
 - (void)makeView {
     hotload::ui::install_theme();
@@ -375,6 +378,7 @@ if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$(
     [self.view registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
     __weak Controls* weak = self;
     self.view.dropped = ^(NSArray<NSURL*>* urls) { [weak sendMidi:urls]; };
+    self.view.clicked = ^{ [weak placeSearch]; };
 
     NSTextField* q = [NSTextField new];
     q.bezeled = NO;
@@ -396,7 +400,14 @@ if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$(
     p->add_files = [weak] { [weak chooseMidi]; };
     p->clear_search = [weak] { weak.search.stringValue = @""; };
     p->midi_menu = [weak](stl::gui::Rect at) { [weak midiMenuAt:at]; };
-    p->pick_plugin = [weak](bool instrument, stl::gui::Rect at) { [weak pluginMenu:instrument at:at]; };
+    p->focus_search = [weak] { [weak.window makeFirstResponder:weak.search]; };
+    p->save_prefs = [](const nlohmann::json& prefs) {
+        [NSUserDefaults.standardUserDefaults setObject:@(prefs.dump().c_str()) forKey:@"plugins"];
+    };
+    if (NSString* saved = [NSUserDefaults.standardUserDefaults stringForKey:@"plugins"]) {
+        const auto prefs = nlohmann::json::parse(saved.UTF8String, nullptr, false);
+        if (prefs.is_object()) p->set_prefs(prefs);
+    }
     p->edit_tempo = [weak](stl::gui::Rect at, const std::string& now) { [weak editTempoAt:at now:now]; };
 }
 // The search field sits in the well the panel draws for it, which moves down when the bar takes two rows.
@@ -404,6 +415,30 @@ if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$(
     const stl::gui::Rect r = panel_->search_rect();
     const NSRect want = NSMakeRect(r.x + 8, r.y + 6, r.w - 16, r.h - 10);
     if (!NSEqualRects(self.search.frame, want)) self.search.frame = want;
+    NSString* says = @(panel_->search_placeholder().c_str());
+    if (![self.search.placeholderAttributedString.string isEqualToString:says])
+        self.search.placeholderAttributedString = [[NSAttributedString alloc] initWithString:says
+            attributes:@{NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0x8f / 255.0 green:0x94 / 255.0 blue:0x9a / 255.0 alpha:1],
+                         NSFontAttributeName: self.search.font}];
+}
+// The installed plugins, asked again every second while the engine is still reading new ones.
+- (void)fetchPlugins:(NSUInteger)which {
+    if (which != self.polls || !self.url) return;
+    __weak Controls* weak = self;
+    [[self.session dataTaskWithRequest:[self request:@"plugins" body:nil]
+                     completionHandler:^(NSData* data, NSURLResponse*, NSError*) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            Controls* me = weak;
+            if (!me || which != me.polls) return;
+            if (data) {
+                me->panel_->set_plugins(std::string(static_cast<const char*>(data.bytes), data.length));
+                [me.view redraw];
+            }
+            if (me->panel_->plugins_scanning())
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(),
+                               ^{ [weak fetchPlugins:which]; });
+        });
+    }] resume];
 }
 - (void)controlTextDidChange:(NSNotification*)note {
     if (note.object == self.search) {
@@ -425,6 +460,14 @@ if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$(
     if (c == self.tempo && sel == @selector(cancelOperation:)) {   // Escape: leave the tempo as it was
         self.tempo.stringValue = @"";
         [self.window makeFirstResponder:self.view];
+        return YES;
+    }
+    if (c == self.search && panel_->plugins_side() &&
+        (sel == @selector(moveUp:) || sel == @selector(moveDown:) || sel == @selector(insertNewline:))) {
+        stl::gui::KeyEvent e;
+        e.key = sel == @selector(moveUp:) ? stl::gui::Key::Up : sel == @selector(moveDown:) ? stl::gui::Key::Down
+                                                                                           : stl::gui::Key::Return;
+        if (panel_->key_down(e)) [self.view redraw];
         return YES;
     }
     if (c == self.search && sel == @selector(cancelOperation:)) {   // Escape: clear the search
@@ -486,34 +529,6 @@ if(D.recent.length&&!D.busy){$('recent').hidden=false;for(const r of D.recent)$(
 }
 - (void)menuCommand:(NSMenuItem*)item {
     [self post:@"command" text:std::string([item.representedObject UTF8String])];
-}
-- (void)pluginMenu:(BOOL)instrument at:(stl::gui::Rect)at {
-    __weak Controls* weak = self;
-    [[self.session dataTaskWithRequest:[self request:@"plugins" body:nil]
-                     completionHandler:^(NSData* data, NSURLResponse*, NSError*) {
-        id list = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            Controls* me = weak;
-            if (!me || ![list isKindOfClass:NSArray.class]) return;
-            NSMenu* m = [NSMenu new];
-            NSMenuItem* head = [m addItemWithTitle:instrument ? @"Play into your effect:" : @"Add an effect:" action:nil keyEquivalent:@""];
-            head.enabled = NO;
-            NSArray* sorted = [list sortedArrayUsingComparator:^(NSDictionary* a, NSDictionary* b) {
-                return [a[@"name"] localizedCaseInsensitiveCompare:b[@"name"]];
-            }];
-            for (NSDictionary* p in sorted) {
-                if (![p isKindOfClass:NSDictionary.class] || ![p[@"path"] isKindOfClass:NSString.class]) continue;
-                NSString* title = [NSString stringWithFormat:@"%@  (%@)", p[@"name"], p[@"format"] ?: @""];
-                NSMenuItem* item = [m addItemWithTitle:title action:@selector(menuCommand:) keyEquivalent:@""];
-                item.target = me;
-                item.representedObject = @(me->panel_->plugin_command(instrument, [p[@"path"] UTF8String]).c_str());
-            }
-            if (m.numberOfItems == 1) [m addItemWithTitle:@"No plugins found" action:nil keyEquivalent:@""].enabled = NO;
-            const NSPoint at_ = [me.view convertPoint:me.view.window.mouseLocationOutsideOfEventStream fromView:nil];
-            [m popUpMenuPositioningItem:nil atLocation:at_ inView:me.view];
-        });
-    }] resume];
-    (void)at;
 }
 - (void)chooseMidi {
     NSOpenPanel* panel = [NSOpenPanel openPanel];

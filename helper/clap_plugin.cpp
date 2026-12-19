@@ -382,6 +382,40 @@ const clap_host_thread_check ClapPlugin::kThreadCheck = {&ClapPlugin::is_main_th
 
 }   // namespace
 
+bool describe_clap(const std::string& bundle, std::vector<PluginClass>* out, std::string* error) {
+    auto fail = [&](const std::string& e) {
+        if (error) *error = e;
+        return false;
+    };
+    Module module;
+    if (!open_module(bundle, &module, error)) return false;
+    const auto* entry = static_cast<const clap_plugin_entry*>(find_symbol(module, "clap_entry"));
+    if (!entry) return fail("not a CLAP: no clap_entry in " + module.binary);
+    if (!entry->init(bundle.c_str())) return fail("the CLAP entry failed to initialize");
+    const auto* factory = static_cast<const clap_plugin_factory*>(entry->get_factory(CLAP_PLUGIN_FACTORY_ID));
+    if (!factory) return fail("the CLAP has no plugin factory");
+    for (uint32_t i = 0, n = factory->get_plugin_count(factory); i < n; ++i) {
+        const auto* d = factory->get_plugin_descriptor(factory, i);
+        if (!d || !d->id) continue;
+        PluginClass c;
+        c.id = d->id;
+        c.name = d->name ? d->name : "";
+        c.vendor = d->vendor ? d->vendor : "";
+        c.version = d->version ? d->version : "";
+        for (const char* const* f = d->features; f && *f; ++f) {
+            if (!c.categories.empty()) c.categories += '|';
+            c.categories += *f;
+            if (std::strcmp(*f, CLAP_PLUGIN_FEATURE_INSTRUMENT) == 0) c.instrument = true;
+            else if (std::strcmp(*f, CLAP_PLUGIN_FEATURE_DRUM_MACHINE) == 0 || std::strcmp(*f, CLAP_PLUGIN_FEATURE_DRUM) == 0)
+                c.drums = true;
+        }
+        out->push_back(std::move(c));
+    }
+    entry->deinit();
+    if (out->empty()) return fail("the CLAP has no plugins");
+    return true;
+}
+
 std::unique_ptr<Plugin> load_clap(const std::string& bundle, const std::string& id, std::string* error) {
     auto p = std::make_unique<ClapPlugin>();
     if (!p->load(bundle, id, error)) return nullptr;
