@@ -18,6 +18,7 @@
 #include "copies.h"
 #include "discovery.h"
 #include "ipc.h"
+#include "jucer.h"
 #include "groove_control.h"
 #include "grooves.h"
 #include "library.h"
@@ -653,6 +654,82 @@ void test_library() {
 #endif
 }
 
+// A Projucer project: where Xcode and Visual Studio put each configuration's plugin, by the Projucer's own rules.
+void test_jucer() {
+    const fs::path file = fs::path("proj") / "My Synth.jucer";
+    const std::string xml = R"(<?xml version="1.0" encoding="UTF-8"?>
+<!-- written by hand, as the Projucer would -->
+<JUCERPROJECT name="My Synth" projectType="audioplug" pluginFormats="buildVST3,buildAU">
+  <MAINGROUP id="a" name="My Synth"><GROUP id="b" name="Source"/></MAINGROUP>
+  <EXPORTFORMATS>
+    <XCODE_MAC targetFolder="Builds/MacOSX">
+      <CONFIGURATIONS>
+        <CONFIGURATION name="Debug" isDebug="1"/>
+        <CONFIGURATION name="Release" isDebug="0" targetName="Synth &amp; Co" binaryPath="out/mac"/>
+      </CONFIGURATIONS>
+    </XCODE_MAC>
+    <VS2022>
+      <CONFIGURATIONS>
+        <CONFIGURATION name="Debug" winArchitecture="ARM64"/>
+        <CONFIGURATION name="Release" binaryPath="..\shared\bin"/>
+      </CONFIGURATIONS>
+    </VS2022>
+  </EXPORTFORMATS>
+</JUCERPROJECT>
+)";
+    std::string err;
+    auto p = parse_jucer(xml, file, &err);
+    CHECK(p.has_value());
+    if (!p) return;
+    CHECK(p->name == "My Synth" && p->type == "audioplug");
+    CHECK(p->formats.size() == 2);
+    CHECK(p->exporters.size() == 2);
+    if (p->exporters.size() != 2) return;
+    const auto& mac = p->exporters[0];
+    const auto& vs = p->exporters[1];
+    CHECK(mac.kind == "XCODE_MAC" && vs.kind == "VS2022");
+    CHECK(vs.folder == (fs::path("proj") / "Builds" / "VisualStudio2022").lexically_normal());   // the default
+    CHECK(mac.configs.size() == 2 && mac.configs[0].target_name == "My Synth");   // defaults to the name
+    CHECK(mac.configs.size() == 2 && mac.configs[1].target_name == "Synth & Co"); // entities decoded
+
+    const auto m = jucer_artifacts(*p, mac);
+    CHECK(m.size() == 4);   // VST3 and AU, Debug and Release
+    if (m.size() == 4) {
+        CHECK(m[0].format == Format::VST3 && m[0].config == "Debug");
+        CHECK(m[0].bundle == (fs::path("proj") / "Builds" / "MacOSX" / "build" / "Debug" / "My Synth.vst3").lexically_normal());
+        CHECK(m[1].bundle == (fs::path("proj") / "out" / "mac" / "Synth & Co.vst3").lexically_normal());
+        CHECK(m[2].format == Format::AU && m[2].bundle.filename() == "My Synth.component");
+    }
+    const auto w = jucer_artifacts(*p, vs);
+    CHECK(w.size() == 2);   // no AU on Windows
+    if (w.size() == 2) {
+        CHECK(w[0].bundle == (fs::path("proj") / "Builds" / "VisualStudio2022" / "ARM64" / "Debug" / "VST3" / "My Synth.vst3").lexically_normal());
+        CHECK(w[1].bundle == (fs::path("proj") / ".." / "shared" / "bin" / "VST3" / "My Synth.vst3").lexically_normal());
+    }
+
+    // Not a plugin: no builds. Not a Projucer project, or broken XML: refused, with a reason.
+    auto app = parse_jucer(R"(<JUCERPROJECT name="App" projectType="guiapp"><EXPORTFORMATS><XCODE_MAC/></EXPORTFORMATS></JUCERPROJECT>)", file, &err);
+    CHECK(app && app->exporters.size() == 1 && jucer_artifacts(*app, app->exporters[0]).empty());
+    err.clear();
+    CHECK(!parse_jucer("<project name=\"x\"/>", file, &err) && !err.empty());
+    for (const char* bad : { "", "<JUCERPROJECT", "<JUCERPROJECT name=\"x></JUCERPROJECT>", "<JUCERPROJECT></OTHER>",
+                             "<JUCERPROJECT/><JUCERPROJECT/>", "<!-- never closed", "<JUCERPROJECT a=b/>", "<a&#99999999;>" }) {
+        err.clear();
+        CHECK(!parse_jucer(bad, file, &err) && !err.empty());
+    }
+    std::string deep;
+    for (int i = 0; i < 100000; ++i) deep += "<a>";
+    CHECK(!parse_jucer(deep, file, &err));   // refused, without running out of stack
+    CHECK(legal_file_name("A/B: \"C\"?") == "AB C");
+
+    // Finding the file: the folder's own .jucer, not macOS's "._" metadata beside it.
+    const fs::path dir = temp_dir("jucer");
+    for (const char* name : { "Synth.jucer", "._Synth.jucer", "notes.txt" }) std::ofstream(dir / name) << "x";
+    const auto found = find_jucer_files(dir);
+    CHECK(found.size() == 1 && found[0].filename() == "Synth.jucer");
+    CHECK(find_jucer_files(dir / "Synth.jucer").size() == 1);
+}
+
 int main() {
     test_midi_file();
     test_library();
@@ -664,6 +741,7 @@ int main() {
     test_build_copies();
     test_plugin_category();
     test_bundled_library();
+    test_jucer();
     test_mac_ninja();
     test_windows_visual_studio();
     test_no_reply_yet();

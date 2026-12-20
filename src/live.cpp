@@ -17,6 +17,7 @@ bool parse_source(const std::string& s, Source* out) {
     else if (s == "sine") *out = Source::Sine;
     else if (s == "noise") *out = Source::Noise;
     else if (s == "pulse") *out = Source::Pulse;
+    else if (s == "live") *out = Source::Live;
     else return false;
     return true;
 }
@@ -27,6 +28,7 @@ const char* source_name(Source s) {
         case Source::Sine: return "sine";
         case Source::Noise: return "noise";
         case Source::Pulse: return "pulse";
+        case Source::Live: return "live";
     }
     return "silence";
 }
@@ -79,6 +81,9 @@ struct LiveHost::Impl {
     LiveOptions o;
     ma_context context{};
     ma_device device{};
+    bool duplex = false;                        // the device is listening to its input too
+    std::atomic<int> source_now{0};             // a Source: what an effect hears, read once a block
+    Source blk_source = Source::Silence;
     bool context_ok = false, device_ok = false;
     double sr = 48000;
 
@@ -207,15 +212,37 @@ struct LiveHost::Impl {
         fade_in_left = chain_fade();
     }
 
-    static void callback(ma_device* d, void* out, const void*, ma_uint32 frames) {
-        static_cast<Impl*>(d->pUserData)->process(static_cast<float*>(out), static_cast<int>(frames));
+    // Opens the device for playback, or for playback and its input. The callback is not running.
+    bool open_device(bool with_input, ma_uint32 rate) {
+        ma_device_config cfg = ma_device_config_init(with_input ? ma_device_type_duplex : ma_device_type_playback);
+        cfg.playback.format = ma_format_f32;
+        cfg.playback.channels = 2;
+        if (with_input) {
+            cfg.capture.format = ma_format_f32;
+            cfg.capture.channels = 2;
+        }
+        cfg.sampleRate = rate;
+        cfg.periodSizeInFrames = static_cast<ma_uint32>(o.block);
+        cfg.dataCallback = &Impl::callback;
+        cfg.pUserData = this;
+        cfg.noPreSilencedOutputBuffer = MA_TRUE;
+        if (ma_device_init(&context, &cfg, &device) != MA_SUCCESS) return false;
+        device_ok = true;
+        duplex = with_input;
+        return true;
+    }
+
+    static void callback(ma_device* d, void* out, const void* in, ma_uint32 frames) {
+        static_cast<Impl*>(d->pUserData)->process(static_cast<float*>(out), static_cast<const float*>(in),
+                                                  static_cast<int>(frames));
     }
 
     float input_sample(std::int64_t pos) {
         if (paused_now) return 0.0f;
         const double frames_per_beat = sr * 60.0 / block_tempo;
-        switch (o.source) {
-            case Source::Silence: return 0.0f;
+        switch (blk_source) {
+            case Source::Silence:
+            case Source::Live: return 0.0f;   // Live is read from the device, in process()
             case Source::Sine: return 0.25f * static_cast<float>(std::sin(2.0 * 3.141592653589793 * 220.0 * double(pos) / sr));
             case Source::Noise:
                 noise = noise * 1664525u + 1013904223u;
@@ -315,7 +342,7 @@ struct LiveHost::Impl {
         in_swap.store(false, std::memory_order_release);
     }
 
-    void process(float* out, int frames) {
+    void process(float* out, const float* in, int frames) {
         if (!timing_set) {
             make_audio_thread(double(frames) / sr);
             timing_set = true;
@@ -364,8 +391,18 @@ struct LiveHost::Impl {
             ne = add_live(ne);
             now_beats.store(seq.beats, std::memory_order_relaxed);
             now_tempo.store(seq.tempo, std::memory_order_relaxed);
-            for (int i = 0; i < n; ++i) input[i] = input_sample(sample_pos + i);
+            blk_source = static_cast<Source>(source_now.load(std::memory_order_relaxed));
             const float* source[2] = {input, input};
+            if (blk_source == Source::Live && in && !paused_now) {
+                // The device's input, stereo (miniaudio makes a mono microphone two channels).
+                for (int i = 0; i < n; ++i) {
+                    input[i] = in[size_t(at + i) * 2];
+                    input_r[i] = in[size_t(at + i) * 2 + 1];
+                }
+                source[1] = input_r;
+            } else {
+                for (int i = 0; i < n; ++i) input[i] = input_sample(sample_pos + i);
+            }
             std::uint64_t front_ns = 0;
             bool front_ok = true;
             if (front >= 0) {
@@ -523,20 +560,12 @@ bool LiveHost::start(const LiveOptions& o, LiveTarget first, const std::vector<L
         return false;
     }
     m.context_ok = true;
-    ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
-    cfg.playback.format = ma_format_f32;
-    cfg.playback.channels = 2;
-    cfg.sampleRate = static_cast<ma_uint32>(o.sample_rate);
-    cfg.periodSizeInFrames = static_cast<ma_uint32>(m.o.block);
-    cfg.dataCallback = &Impl::callback;
-    cfg.pUserData = &m;
-    cfg.noPreSilencedOutputBuffer = MA_TRUE;
-    if (ma_device_init(&m.context, &cfg, &m.device) != MA_SUCCESS) {
-        *error = "cannot open the audio device";
+    m.source_now.store(static_cast<int>(o.source));
+    if (!m.open_device(o.source == Source::Live, static_cast<ma_uint32>(o.sample_rate))) {
+        *error = o.source == Source::Live ? "cannot open the audio device with its input" : "cannot open the audio device";
         stop();
         return false;
     }
-    m.device_ok = true;
     m.sr = m.device.sampleRate;
     // Two seconds more than is ever asked for, so that what is being read is not being written over.
     m.kept = std::vector<std::atomic<float>>((kKeptSeconds + 2) * static_cast<std::size_t>(m.sr) * 2);
@@ -554,9 +583,38 @@ void LiveHost::stop() {
     if (m.device_ok) ma_device_uninit(&m.device);
     if (m.context_ok) ma_context_uninit(&m.context);
     m.device_ok = m.context_ok = false;
+    m.duplex = false;
     m.free_spent();   // the audio thread is gone
     delete m.pending_change.exchange(nullptr);
 }
+
+bool LiveHost::set_source(Source src, std::string* error) {
+    auto& m = *impl_;
+    const bool want_input = src == Source::Live;
+    if (m.device_ok && m.duplex != want_input) {
+        // The device is opened again, with or without its input; the callback is stopped meanwhile.
+        const ma_uint32 rate = static_cast<ma_uint32>(m.sr);
+        ma_device_uninit(&m.device);
+        m.device_ok = false;
+        bool ok = m.open_device(want_input, rate) && ma_device_start(&m.device) == MA_SUCCESS;
+        if (!ok) {
+            if (m.device_ok) ma_device_uninit(&m.device);
+            m.device_ok = false;
+            // Back as it was.
+            if (!m.open_device(!want_input, rate) || ma_device_start(&m.device) != MA_SUCCESS) {
+                if (error) *error = "the audio device stopped and could not be opened again";
+                return false;
+            }
+            if (error) *error = want_input ? "the sound card's input can't be opened" : "the audio device can't be opened without its input";
+            return false;
+        }
+    }
+    m.source_now.store(static_cast<int>(src), std::memory_order_relaxed);
+    m.o.source = src;
+    return true;
+}
+
+Source LiveHost::source() const { return static_cast<Source>(impl_->source_now.load(std::memory_order_relaxed)); }
 
 bool LiveHost::swap_to(LiveTarget next) {
     auto& m = *impl_;

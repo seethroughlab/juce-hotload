@@ -3,7 +3,7 @@
 // protocol.
 //
 // Requests (each may carry "id", echoed in the reply):
-//   {"cmd":"load","path":"/x/My Plugin.vst3","format":"vst3"|"clap","plugin_id":""}
+//   {"cmd":"load","path":"/x/My Plugin.vst3","format":"vst3"|"clap"|"au","plugin_id":""}   (au: macOS)
 //   {"cmd":"describe","path":"/x/My Plugin.vst3"}  -> {"plugins":[{name,vendor,version,id,categories,instrument,drums}]}
 //   {"cmd":"render","sample_rate":48000,"block":512,"seconds":2,"tempo":120,"input":"silence"|"sine",
 //    "notes":[{"at":0.0,"length":1.0,"key":60,"velocity":0.8}],"out":"/x/out.wav"}
@@ -470,7 +470,13 @@ void handle(const std::string& text) {
         while (!p.empty() && (p.back() == '/' || p.back() == '\\')) p.pop_back();
         std::vector<PluginClass> found;
         std::string error;
+#ifdef __APPLE__
+        const bool ok = ends_with(p, ".clap") ? describe_clap(path, &found, &error)
+                        : ends_with(p, ".component") ? describe_au(path, &found, &error)
+                                                     : describe_vst3(path, &found, &error);
+#else
         const bool ok = ends_with(p, ".clap") ? describe_clap(path, &found, &error) : describe_vst3(path, &found, &error);
+#endif
         if (!ok) return fail(error.empty() ? "cannot read the plugin" : error, req);
         json list = json::array();
         for (const auto& c : found)
@@ -488,9 +494,13 @@ void handle(const std::string& text) {
         if (format.empty()) {
             std::string p = path;
             while (!p.empty() && (p.back() == '/' || p.back() == '\\')) p.pop_back();
-            format = ends_with(p, ".clap") ? "clap" : "vst3";
+            format = ends_with(p, ".clap") ? "clap" : ends_with(p, ".component") ? "au" : "vst3";
         }
         std::string error;
+#ifdef __APPLE__
+        if (format == "au") plugin = load_au(path, req.value("plugin_id", ""), &error);
+        else
+#endif
         plugin = format == "clap" ? load_clap(path, req.value("plugin_id", ""), &error)
                                   : load_vst3(path, req.value("plugin_id", ""), &error);
         if (!plugin) return fail(error.empty() ? "cannot load the plugin" : error, req);

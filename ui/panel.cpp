@@ -989,9 +989,17 @@ void Panel::draw_chain(Renderer2D& r, Rect a) {
     auto cmd = [this](std::string c) { return [this, c] { if (command) command(c); }; };
     {
         Item it;
-        it.card.title = effect && !truthy(I) ? "Test signal" : none ? "Your playing" : source;
-        it.card.kind = effect && !truthy(I) ? "Into your effect" : !group.empty() && !none ? "Notes" + std::string(kDot) + group : "Notes";
-        it.card.detail = effect && !truthy(I) ? source : none ? "MIDI devices and pads" : "Loops; choose another on the left";
+        const bool signal = effect && !truthy(I);
+        const bool live = source == "live";
+        it.card.title = signal ? (live ? "Live input" : "Test signal") : none ? "Your playing" : source;
+        it.card.kind = signal ? "Into your effect" : !group.empty() && !none ? "Notes" + std::string(kDot) + group : "Notes";
+        it.card.detail = signal ? (live ? "The sound card's input" : source) : none ? "MIDI devices and pads" : "Loops; choose another on the left";
+        if (signal) {
+            // What the effect hears; the one chosen now can't be pressed.
+            it.card.rows = { { { "Pulse", source != "pulse" }, { "Sine", source != "sine" } },
+                             { { "Noise", source != "noise" }, { "Live in", !live } } };
+            it.acts = { { cmd("input pulse"), cmd("input sine") }, { cmd("input noise"), cmd("input live") } };
+        }
         items.push_back(std::move(it));
     }
     if (truthy(I)) {

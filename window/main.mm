@@ -192,14 +192,14 @@
 - (void)showStart:(NSString*)message choices:(NSArray<NSString*>*)choices {
     [self page:@{@"title": choices.count ? @"Which plugin?" : @"What shall we play?",
                  @"about": choices.count ? @"This project makes several."
-                     : @"Open your plugin project's folder (built once with CMake), or a built .vst3 or .clap. It plays, and every new build is swapped in while it does.",
+                     : @"Open your plugin project's folder (CMake, built once, or Projucer), or a built .vst3 or .clap. It plays, and every new build is swapped in while it does.",
                  @"message": message ?: @"", @"choices": choices, @"path": self.playing ?: @"", @"busy": @NO, @"recent": [self recent]}];
 }
 - (void)openDocument:(id)sender {
     [self show];
     NSOpenPanel* panel = [NSOpenPanel openPanel];
     panel.canChooseDirectories = YES;
-    panel.message = @"Choose a plugin project's folder, or a built .vst3 or .clap";
+    panel.message = @"Choose a plugin project's folder or .jucer file, or a built .vst3 or .clap";
     panel.prompt = @"Play";
     [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse r) {
         if (r == NSModalResponseOK) [self play:panel.URL.path plugin:nil];

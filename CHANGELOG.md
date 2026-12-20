@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Projucer projects.** Open the folder with your `.jucer` file (or the file itself), and build in Xcode or
+  Visual Studio as usual: juce-hotload works out where each configuration's plugin is built, by the Projucer's own
+  rules, and reloads it on every build.
+- **Live input for effects.** An effect can hear your microphone or an instrument plugged into the sound card,
+  as well as the test signals. Choose it on the first card of the chain, or type `input live`; the sound card's
+  input is opened only while it is chosen, and macOS asks for permission the first time. The test signals can now
+  be switched while it plays too.
+- **Audio Units (macOS).** Play your plugin's AU build with `--format au`, or open a project that builds only an
+  AU. Each build is loaded straight from the build folder, never installed, and reloaded like the VST3: settings
+  carried over, its own editor in the plugin window.
 - **Linux**: the app, the helper and the tests build and run on Linux (x86_64 and ARM64). Sound through ALSA (so
   PulseAudio and PipeWire too), MIDI devices through the ALSA sequencer, plugin windows on X11, with the run loop
   VST3 and CLAP editors need there (JUCE's included). The controls are the page in your browser, as on Windows.

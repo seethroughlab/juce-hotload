@@ -25,7 +25,7 @@ struct Transport {
 };
 
 struct PluginInfo {
-    std::string format;        // "VST3" | "CLAP"
+    std::string format;        // "VST3" | "CLAP" | "AU"
     std::string name, vendor, version;
     std::string id;            // VST3 class ID (32 hex digits) or CLAP id
     bool instrument = false;
@@ -94,5 +94,10 @@ bool describe_clap(const std::string& bundle, std::vector<PluginClass>* out, std
 
 std::unique_ptr<Plugin> load_vst3(const std::string& bundle, const std::string& id, std::string* error);
 std::unique_ptr<Plugin> load_clap(const std::string& bundle, const std::string& id, std::string* error);
+#ifdef __APPLE__
+// Audio Units (version 2): a .component bundle, loaded without being installed. `id` is "type subtype manufacturer".
+bool describe_au(const std::string& bundle, std::vector<PluginClass>* out, std::string* error);
+std::unique_ptr<Plugin> load_au(const std::string& bundle, const std::string& id, std::string* error);
+#endif
 
 }   // namespace hotload

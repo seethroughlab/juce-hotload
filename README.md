@@ -1,13 +1,14 @@
 # juce-hotload
 
 A hot-reload host for JUCE plugin development: open your project once, then every build is picked up and played,
-on macOS, Windows and Linux. The host itself works with any VST3 or CLAP plugin; finding your plugin from the project is
+on macOS, Windows and Linux. The host itself works with any VST3 or CLAP plugin, and Audio Units on macOS; finding your plugin from the project is
 JUCE-aware.
 
 juce-hotload is an independent community project, not affiliated with or endorsed by JUCE or Raw Material Software.
 
-Built so far: **finding your plugin, noticing new builds** (milestone 1), and milestone 2: **each build in its own
-helper**, **played live**, **reloaded on every build**, with **the plugin's window** and **effects after it**.
+New to JUCE? [Your first plugin with juce-hotload](docs/getting-started.md) takes JUCE's own example plugin from
+download to hearing your first change, in about five minutes. [How it works](docs/how-it-works.md) explains what
+happens on each build, and [CONTRIBUTING](CONTRIBUTING.md) how to build it, test it and report a problem.
 
 ## Get it
 
@@ -38,13 +39,19 @@ computer only.
   so every VST3, CLAP, AU and Standalone output of every configuration is known by its real path, with no
   scanning and no picking files. Build folders up to two levels down (`build/`, `cmake-build-debug/`,
   `out/build/x64-Debug/`) are found when their source is your project.
+- **Projucer projects too.** With no CMake build folder, it reads your `.jucer` file and works out where Xcode
+  (macOS) or Visual Studio (Windows) builds each configuration's plugin, by the Projucer's own rules, including a
+  custom binary path or target name. Build in your IDE as usual. The Projucer can't build CLAP, so it plays the VST3.
 - **Reads a VST3's identity without loading it**, from the `moduleinfo.json` JUCE writes into the bundle.
 - **Notices finished builds.** `watch` reports a build once its files have changed and then stayed still (JUCE
   writes several files, and rewrites `moduleinfo.json` after the link).
 
-- **Loads each build in its own process.** `juce-hotload-helper` loads one VST3 or CLAP, renders it offline, and
+- **Loads each build in its own process.** `juce-hotload-helper` loads one VST3, CLAP or (on macOS) Audio Unit, renders it offline, and
   saves and restores its state, driven by one JSON object per line on stdin/stdout. A new build gets a new helper:
   plugin code is never unloaded in place. Anything the plugin prints goes to stderr, never into the protocol.
+- **Plays Audio Units too (macOS).** `--format au`, or a project that builds only an AU, plays its `.component`.
+  It's loaded straight from the build, registered in the helper's process only, so it's never installed and
+  never cached by macOS between builds.
 - **Loads a copy, never the build itself,** so the build folder is never locked (Windows) or cached (macOS).
 - **Reloads every build while it plays.** `play` follows your project: when a build lands it is copied, loaded
   in a fresh helper, given the plugin's state from the build playing now, and crossfaded in over 30 ms, with the
@@ -55,7 +62,9 @@ computer only.
   crashed plugin is reported, while the app keeps running. An instrument plays a looping pattern (`chord`, `arp`,
   `bass`, `climb` across the whole range, `hit` on every beat, or for drum plugins `drums`, a two-bar groove on
   General MIDI drum notes, and `kit`, every GM drum note in turn), with tempo and position for plugins that sync
-  to the host. An effect gets a test signal (`pulse` on every beat, `sine`, `noise`).
+  to the host. An effect gets a test signal (`pulse` on every beat, `sine`, `noise`), or **live input**: your microphone or an
+  instrument plugged into the sound card, opened only while you choose it. Switch between them while it plays (the
+  buttons on the first card, or `input live`).
 - **Has a library of drum grooves.** Two dozen of them, from sparse to dense, straight to swung, in 3, 4, 5 and 7,
   all on eight core GM drum notes (`juce-hotload grooves` lists them). Start on one with `--pattern broken`, then
   type while it plays, each followed by Enter: `]` next, `[` previous, `groove waltz`, `tempo 140` (kept for every
@@ -198,13 +207,11 @@ so they need no third-party plugin and no sound card (the window tests open real
 
 ## Not yet
 
-- Audio input for effects (they hear a test signal, or an instrument you choose).
 - Pitch bend, mod wheel and other controllers from a MIDI keyboard: only notes for now.
-- Projucer projects: CMake ones only.
-- Audio Units: VST3 and CLAP only.
+- Installed Audio Units in the effect chain: your own plugin can be an Audio Unit, but the chain takes VST3 and CLAP.
 - The native window on Windows: the controls are a page in your browser there.
 
-See the design doc for what is planned.
+Ideas and requests are welcome as [issues](https://github.com/seethroughlab/juce-hotload/issues).
 
 ## Licence
 

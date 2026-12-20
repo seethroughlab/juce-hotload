@@ -124,6 +124,8 @@ public:
     void set_beat(nlohmann::json beat) { memory_["beat"] = std::move(beat); }
     std::vector<Notice> take_notices();
     const LiveOptions& options() const { return options_; }
+    // What an effect hears when no instrument plays into it (see LiveHost::set_source).
+    bool set_source(Source s, std::string* error);
     LiveHost& host() { return host_; }
     const Running* current() const { return current_.get(); }
     const std::vector<Effect>& effects() const { return effects_; }

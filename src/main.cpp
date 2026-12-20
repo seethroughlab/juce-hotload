@@ -3,7 +3,7 @@
 //   juce-hotload targets [project-or-build-dir] [--json] [--no-configure]
 //   juce-hotload watch   [project-or-build-dir] [--json] [--no-configure] [--config NAME]
 //                           [--interval MS] [--settle MS]
-//   juce-hotload play    [project-or-build-dir | plugin.vst3 | plugin.clap] [--plugin NAME] [--format vst3|clap]
+//   juce-hotload play    [project-or-build-dir | plugin.vst3 | plugin.clap | plugin.component] [--plugin NAME] [--format vst3|clap|au]
 //                           [--config NAME] [--pattern NAME] [--input SOURCE] [--tempo BPM] [--block FRAMES]
 //                           [--rate HZ] [--seconds N] [--settle MS] [--null-device] [--json]
 //                           [--then EFFECT.vst3|EFFECT.clap]... [--no-window]
@@ -40,6 +40,7 @@
 
 #include "copies.h"
 #include "discovery.h"
+#include "jucer.h"
 #include "helper_process.h"
 #include "installed.h"
 #include "ipc.h"
@@ -99,7 +100,7 @@ void usage() {
                  "  juce-hotload watch   [project-or-build-dir] [--json] [--no-configure] [--config NAME]\n"
                  "                          [--interval MS] [--settle MS]\n"
                  "  juce-hotload play    [project-or-build-dir | plugin.vst3 | plugin.clap] [--plugin NAME]\n"
-                 "                          [--format vst3|clap] [--config NAME] [--pattern NAME] [--input SOURCE]\n"
+                 "                          [--format vst3|clap|au] [--config NAME] [--pattern NAME] [--input SOURCE]\n"
                  "                          [--tempo BPM] [--block FRAMES] [--rate HZ] [--seconds N] [--settle MS]\n"
                  "                          [--null-device] [--json] [--then EFFECT.vst3|EFFECT.clap]... [--no-window]\n"
                  "    plays the plugin (through the effects), and swaps in each new build as it lands\n"
@@ -109,7 +110,7 @@ void usage() {
                  "    --fresh: the plugin as it starts, without its settings or the chain from last time\n"
                  "    --midi FILE: plays a MIDI file, over and over\n"
                  "    --vary: a groove changes a little on each repeat, with fills\n"
-                 "    inputs (for effects): silence, sine, noise, pulse\n"
+                 "    inputs (for effects): silence, sine, noise, pulse, live (the sound card's input)\n"
                  "    while it plays, type help and Enter for the commands: the groove, the tempo, the effects\n"
                  "  juce-hotload grooves\n"
                  "    lists the drum grooves\n"
@@ -184,13 +185,62 @@ bool configure(const BuildDir& b) {
     return ok;
 }
 
-// The build folders under `dir`, each asked for its targets. Returns false (having said why) when there is none.
+const char* exporter_label(const std::string& kind) {
+    if (kind == "XCODE_MAC") return "Projucer, Xcode";
+    if (kind == "VS2019") return "Projucer, Visual Studio 2019";
+    if (kind == "VS2022") return "Projucer, Visual Studio 2022";
+    if (kind == "VS2026") return "Projucer, Visual Studio 2026";
+    return "Projucer";
+}
+
+// A Projucer project's builds, for this computer's exporters. Returns false (having said why) when there is none.
+bool load_jucer(const Options& o, std::vector<BuildDir>* dirs, std::map<std::string, std::vector<Artifact>>* artifacts) {
+    const auto files = find_jucer_files(o.dir);
+    if (files.empty()) return false;
+    bool any = false;
+    for (const auto& f : files) {
+        std::string err;
+        auto p = read_jucer(f, &err);
+        if (!p) {
+            std::cerr << utf8(f) << ": " << err << ".\n";
+            continue;
+        }
+        if (p->type != "audioplug") {
+            std::cerr << utf8(f) << ": not a plugin project.\n";
+            continue;
+        }
+        bool here = false;
+        for (const auto& e : p->exporters) {
+            if (!exporter_builds_here(e.kind)) continue;
+            here = any = true;
+            BuildDir d;
+            d.build = e.folder;
+            d.source = f;
+            d.generator = exporter_label(e.kind);
+            dirs->push_back(d);
+            (*artifacts)[utf8(d.build)] = jucer_artifacts(*p, e);
+        }
+        if (!here)
+#if defined(__APPLE__)
+            std::cerr << utf8(f) << ": no Xcode (macOS) exporter. Add one in the Projucer, save, and build it in Xcode.\n";
+#else
+            std::cerr << utf8(f) << ": no Visual Studio exporter. Add one in the Projucer, save, and build it in Visual Studio.\n";
+#endif
+    }
+    return any;
+}
+
+// The build folders under `dir`, each asked for its targets, or else a Projucer project's. Returns false (having
+// said why) when there is none.
 bool load(const Options& o, std::vector<BuildDir>* dirs, std::map<std::string, std::vector<Artifact>>* artifacts) {
     *dirs = find_build_dirs(o.dir);
     if (dirs->empty()) {
-        std::cerr << "No CMake build folder found in " << utf8(o.dir)
-                  << " (looked two levels down). Configure the project once, e.g.\n"
-                     "  cmake -S . -B build\n";
+        if (load_jucer(o, dirs, artifacts)) return true;
+        if (!find_jucer_files(o.dir).empty()) return false;   // said why
+        std::cerr << "No CMake build folder or Projucer project found in " << utf8(o.dir)
+                  << " (looked two levels down). Configure a CMake project once, e.g.\n"
+                     "  cmake -S . -B build\n"
+                     "or open the folder with your .jucer file.\n";
         return false;
     }
     for (const auto& b : *dirs) {
@@ -342,7 +392,18 @@ double db(double v) { return v > 1e-9 ? 20.0 * std::log10(v) : -180.0; }
 bool is_bundle(const fs::path& p) {
     std::string ext = p.extension().string();
     std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+#ifdef __APPLE__
+    if (ext == ".component") return true;   // an Audio Unit
+#endif
     return ext == ".vst3" || ext == ".clap";
+}
+
+// Whether this computer can play a plugin of this format.
+bool playable(Format f) {
+#ifdef __APPLE__
+    if (f == Format::AU) return true;
+#endif
+    return f == Format::VST3 || f == Format::CLAP;
 }
 
 // The builds `play` follows: one plugin in one format, every configuration of it (or just --config).
@@ -360,7 +421,7 @@ bool pick_from_project(const Options& o, std::vector<Followed>* out) {
     std::vector<Artifact> all;
     for (const auto& [_, list] : arts)
         for (const auto& a : list)
-            if ((a.format == Format::VST3 || a.format == Format::CLAP) && (o.config.empty() || a.config == o.config) &&
+            if (playable(a.format) && (o.config.empty() || a.config == o.config) &&
                 (o.plugin.empty() || a.plugin == o.plugin))
                 all.push_back(a);
     std::vector<std::string> plugins;
@@ -377,11 +438,12 @@ bool pick_from_project(const Options& o, std::vector<Followed>* out) {
         for (const auto& p : plugins) std::cerr << "  " << p << "\n";
         return false;
     }
-    // VST3 unless asked otherwise, or unless there is only CLAP.
+    // VST3 unless asked otherwise, or unless there is none: then CLAP, then an Audio Unit.
+    auto has = [&](Format f) { return std::any_of(all.begin(), all.end(), [f](const Artifact& a) { return a.format == f; }); };
     Format want = Format::VST3;
     if (o.format == "clap") want = Format::CLAP;
-    else if (o.format.empty() && std::none_of(all.begin(), all.end(), [](const Artifact& a) { return a.format == Format::VST3; }))
-        want = Format::CLAP;
+    else if (o.format == "au") want = Format::AU;
+    else if (o.format.empty() && !has(Format::VST3)) want = has(Format::CLAP) ? Format::CLAP : Format::AU;
     for (const auto& a : all) {
         if (a.format != want) continue;
         Followed f{a.bundle, a.plugin + " " + format_name(a.format) + (a.config.empty() ? "" : " " + a.config),
@@ -389,7 +451,8 @@ bool pick_from_project(const Options& o, std::vector<Followed>* out) {
         out->push_back(std::move(f));
     }
     if (out->empty()) {
-        std::cerr << "No " << (want == Format::CLAP ? "CLAP" : "VST3") << " target for " << plugins[0] << ".\n";
+        std::cerr << "No " << format_name(want) << " target for " << plugins[0]
+                  << (want == Format::AU && !playable(Format::AU) ? " (Audio Units play on macOS only)" : "") << ".\n";
         return false;
     }
     return true;
@@ -745,6 +808,7 @@ int cmd_play(Options o) {
                 "library           the folder of MIDI files, in Finder",
                 "channel N         only that channel of the MIDI file; channel all",
                 "instrument NAME   an installed instrument played into your effect; instrument off",
+                "input NAME        what your effect hears: pulse, sine, noise, silence, or live (the sound card's input)",
                 "vary              each repeat a little different, on or off",
                 "chain             the effects, in order",
                 "add NAME          an installed effect (part of its name, or its full path) at the end",
@@ -845,6 +909,18 @@ int cmd_play(Options o) {
             say(o, {{"event", "library"}, {"folder", utf8(library_folder())}}, "The MIDI files are in " + utf8(library_folder()));
             if (o.windows && !o.as_json) open_outside(utf8(library_folder()));
             return;
+        }
+        if (cmd == "input") {
+            Source src;
+            if (!parse_source(tail, &src))
+                return command_error(line, "input takes pulse, sine, noise, silence or live");
+            std::string err;
+            if (!session->set_source(src, &err)) return command_error(line, "Can't change the input: " + err);
+            const bool plays_in = session->instrument() != nullptr;
+            return say(o, {{"event", "input"}, {"source", source_name(src)}},
+                       std::string(src == Source::Live ? "Your effect hears the sound card's input."
+                                                       : "Your effect hears " + std::string(source_name(src)) + ".") +
+                           (plays_in ? " (An instrument plays into it now; remove it to hear the input.)" : ""));
         }
         if (cmd == "transpose") {
             char* end = nullptr;

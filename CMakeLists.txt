@@ -62,7 +62,7 @@ else()
     target_compile_options(hotload_ipc PRIVATE -Wall -Wextra)
 endif()
 
-add_library(hotload_core STATIC src/discovery.cpp src/watch.cpp src/copies.cpp src/memory.cpp
+add_library(hotload_core STATIC src/discovery.cpp src/jucer.cpp src/watch.cpp src/copies.cpp src/memory.cpp
     src/installed.cpp)
 target_include_directories(hotload_core PUBLIC src)
 target_link_libraries(hotload_core PUBLIC nlohmann_json::nlohmann_json)
@@ -90,9 +90,10 @@ add_executable(juce-hotload-helper
 target_include_directories(juce-hotload-helper PRIVATE helper ${vst3sdk_SOURCE_DIR} ${clap_SOURCE_DIR}/include)
 target_link_libraries(juce-hotload-helper PRIVATE nlohmann_json::nlohmann_json hotload_ipc)
 if(APPLE)
-    target_sources(juce-hotload-helper PRIVATE helper/ui_mac.mm)
-    set_source_files_properties(helper/ui_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-    target_link_libraries(juce-hotload-helper PRIVATE "-framework CoreFoundation" "-framework Cocoa")
+    target_sources(juce-hotload-helper PRIVATE helper/ui_mac.mm helper/au_plugin.mm)
+    set_source_files_properties(helper/ui_mac.mm helper/au_plugin.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(juce-hotload-helper PRIVATE "-framework CoreFoundation" "-framework Cocoa"
+                          "-framework AudioToolbox" "-framework CoreAudioKit")
 elseif(WIN32)
     target_sources(juce-hotload-helper PRIVATE helper/ui_win.cpp)
     target_link_libraries(juce-hotload-helper PRIVATE user32 ole32)
