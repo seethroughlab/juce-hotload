@@ -83,7 +83,7 @@ window shows the new build's editor, with the new text.
 - **Patterns:** the library has 420 MIDI patterns by instrument and genre, and you can drop your own `.mid` files on
   the window.
 - **Effects after it:** add installed effects to the chain to hear your plugin in context.
-- **Your own project:** point juce-hotload at any CMake JUCE project, or at its build folder. Projucer projects
-  aren't supported yet.
+- **Your own project:** point juce-hotload at any CMake JUCE project or its build folder, or at a Projucer project's
+  folder or `.jucer` file. For a Projucer project, build in Xcode or Visual Studio as usual: it plays the VST3.
 
 [How juce-hotload works](how-it-works.md) explains what happens on each build.
