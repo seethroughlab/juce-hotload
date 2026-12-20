@@ -107,7 +107,7 @@ void usage() {
                  "    --fresh: the plugin as it starts, without its settings or the chain from last time\n"
                  "    --midi FILE: plays a MIDI file, over and over\n"
                  "    --vary: a groove changes a little on each repeat, with fills\n"
-                 "    inputs (for effects): silence, sine, noise, pulse\n"
+                 "    inputs (for effects): silence, sine, noise, pulse, live (the sound card's input)\n"
                  "    while it plays, type help and Enter for the commands: the groove, the tempo, the effects\n"
                  "  juce-hotload grooves\n"
                  "    lists the drum grooves\n"
@@ -776,6 +776,7 @@ int cmd_play(Options o) {
                 "library           the folder of MIDI files, in Finder",
                 "channel N         only that channel of the MIDI file; channel all",
                 "instrument NAME   an installed instrument played into your effect; instrument off",
+                "input NAME        what your effect hears: pulse, sine, noise, silence, or live (the sound card's input)",
                 "vary              each repeat a little different, on or off",
                 "chain             the effects, in order",
                 "add NAME          an installed effect (part of its name, or its full path) at the end",
@@ -876,6 +877,18 @@ int cmd_play(Options o) {
             say(o, {{"event", "library"}, {"folder", utf8(library_folder())}}, "The MIDI files are in " + utf8(library_folder()));
             if (o.windows && !o.as_json) open_outside(utf8(library_folder()));
             return;
+        }
+        if (cmd == "input") {
+            Source src;
+            if (!parse_source(tail, &src))
+                return command_error(line, "input takes pulse, sine, noise, silence or live");
+            std::string err;
+            if (!session->set_source(src, &err)) return command_error(line, "Can't change the input: " + err);
+            const bool plays_in = session->instrument() != nullptr;
+            return say(o, {{"event", "input"}, {"source", source_name(src)}},
+                       std::string(src == Source::Live ? "Your effect hears the sound card's input."
+                                                       : "Your effect hears " + std::string(source_name(src)) + ".") +
+                           (plays_in ? " (An instrument plays into it now; remove it to hear the input.)" : ""));
         }
         if (cmd == "transpose") {
             char* end = nullptr;
