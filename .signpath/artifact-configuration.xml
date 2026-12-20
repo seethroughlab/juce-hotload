@@ -1,13 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- What SignPath signs in the artifact the release workflow uploads (the release folder, zipped by GitHub): the two
-     programs. Kept here for review; SignPath uses the copy set in the project's artifact configuration. -->
+     programs, only if their version information names juce-hotload and the release's version (windows/version.rc.in),
+     which release-windows.yml passes as the "version" parameter. Kept here for review; SignPath uses the copy set in
+     the project's artifact configuration. -->
 <artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
   <zip-file>
-    <pe-file path="juce-hotload.exe">
-      <authenticode-sign/>
-    </pe-file>
-    <pe-file path="juce-hotload-helper.exe">
-      <authenticode-sign/>
-    </pe-file>
+    <pe-file-set product-name="juce-hotload" product-version="${version}"
+                 original-filename="${file.name}">
+      <include path="juce-hotload.exe" />
+      <include path="juce-hotload-helper.exe" />
+      <for-each>
+        <authenticode-sign />
+      </for-each>
+    </pe-file-set>
   </zip-file>
 </artifact-configuration>

@@ -49,6 +49,7 @@ jobs:
           version=${TAG#v}
           NO_ZIP=1 tools/package_windows.sh "$version"
           echo "name=juce-hotload-$version-Windows" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Upload the unsigned programs
         id: unsigned
         uses: actions/upload-artifact@v4
@@ -58,7 +59,7 @@ jobs:
           if-no-files-found: error
       - name: Sign
         if: env.SIGNPATH_API_TOKEN != ''
-        uses: signpath/github-action-submit-signing-request@v2
+        uses: signpath/github-action-submit-signing-request@v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
@@ -67,6 +68,8 @@ jobs:
           github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
           wait-for-completion: true
           output-artifact-directory: signed/${{ steps.build.outputs.name }}
+          parameters: |
+            version: ${{ toJSON(steps.build.outputs.version) }}
       - name: Check the signatures
         if: env.SIGNPATH_API_TOKEN != ''
         shell: pwsh
