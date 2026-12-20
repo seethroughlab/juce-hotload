@@ -37,6 +37,7 @@
 
 #include "copies.h"
 #include "discovery.h"
+#include "jucer.h"
 #include "helper_process.h"
 #include "installed.h"
 #include "ipc.h"
@@ -181,13 +182,62 @@ bool configure(const BuildDir& b) {
     return ok;
 }
 
-// The build folders under `dir`, each asked for its targets. Returns false (having said why) when there is none.
+const char* exporter_label(const std::string& kind) {
+    if (kind == "XCODE_MAC") return "Projucer, Xcode";
+    if (kind == "VS2019") return "Projucer, Visual Studio 2019";
+    if (kind == "VS2022") return "Projucer, Visual Studio 2022";
+    if (kind == "VS2026") return "Projucer, Visual Studio 2026";
+    return "Projucer";
+}
+
+// A Projucer project's builds, for this computer's exporters. Returns false (having said why) when there is none.
+bool load_jucer(const Options& o, std::vector<BuildDir>* dirs, std::map<std::string, std::vector<Artifact>>* artifacts) {
+    const auto files = find_jucer_files(o.dir);
+    if (files.empty()) return false;
+    bool any = false;
+    for (const auto& f : files) {
+        std::string err;
+        auto p = read_jucer(f, &err);
+        if (!p) {
+            std::cerr << utf8(f) << ": " << err << ".\n";
+            continue;
+        }
+        if (p->type != "audioplug") {
+            std::cerr << utf8(f) << ": not a plugin project.\n";
+            continue;
+        }
+        bool here = false;
+        for (const auto& e : p->exporters) {
+            if (!exporter_builds_here(e.kind)) continue;
+            here = any = true;
+            BuildDir d;
+            d.build = e.folder;
+            d.source = f;
+            d.generator = exporter_label(e.kind);
+            dirs->push_back(d);
+            (*artifacts)[utf8(d.build)] = jucer_artifacts(*p, e);
+        }
+        if (!here)
+#if defined(__APPLE__)
+            std::cerr << utf8(f) << ": no Xcode (macOS) exporter. Add one in the Projucer, save, and build it in Xcode.\n";
+#else
+            std::cerr << utf8(f) << ": no Visual Studio exporter. Add one in the Projucer, save, and build it in Visual Studio.\n";
+#endif
+    }
+    return any;
+}
+
+// The build folders under `dir`, each asked for its targets, or else a Projucer project's. Returns false (having
+// said why) when there is none.
 bool load(const Options& o, std::vector<BuildDir>* dirs, std::map<std::string, std::vector<Artifact>>* artifacts) {
     *dirs = find_build_dirs(o.dir);
     if (dirs->empty()) {
-        std::cerr << "No CMake build folder found in " << utf8(o.dir)
-                  << " (looked two levels down). Configure the project once, e.g.\n"
-                     "  cmake -S . -B build\n";
+        if (load_jucer(o, dirs, artifacts)) return true;
+        if (!find_jucer_files(o.dir).empty()) return false;   // said why
+        std::cerr << "No CMake build folder or Projucer project found in " << utf8(o.dir)
+                  << " (looked two levels down). Configure a CMake project once, e.g.\n"
+                     "  cmake -S . -B build\n"
+                     "or open the folder with your .jucer file.\n";
         return false;
     }
     for (const auto& b : *dirs) {

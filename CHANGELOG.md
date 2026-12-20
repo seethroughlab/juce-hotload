@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Projucer projects.** Open the folder with your `.jucer` file (or the file itself), and build in Xcode or
+  Visual Studio as usual: juce-hotload works out where each configuration's plugin is built, by the Projucer's own
+  rules, and reloads it on every build.
 - **Live input for effects.** An effect can hear your microphone or an instrument plugged into the sound card,
   as well as the test signals. Choose it on the first card of the chain, or type `input live`; the sound card's
   input is opened only while it is chosen, and macOS asks for permission the first time. The test signals can now
