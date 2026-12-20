@@ -9,6 +9,9 @@
   as well as the test signals. Choose it on the first card of the chain, or type `input live`; the sound card's
   input is opened only while it is chosen, and macOS asks for permission the first time. The test signals can now
   be switched while it plays too.
+- **Audio Units (macOS).** Play your plugin's AU build with `--format au`, or open a project that builds only an
+  AU. Each build is loaded straight from the build folder, never installed, and reloaded like the VST3: settings
+  carried over, its own editor in the plugin window.
 
 ## 0.1.1 (2026-12-19)
 
