@@ -293,6 +293,25 @@ def near_all(values, want, tol=0.03):
     return bool(values) and all(abs(v - want) < tol for v in values)
 
 
+def levels_after(ev, kind, nth=0, until=None, until_nth=0):
+    """Each second's peak against the synth alone, from after the nth `kind` event to the until_nth `until` event, in
+    the order the app printed them. Seconds are counted by the audio, which can fall behind the clock on a slow
+    machine, so this is steadier than a time. The first second after the event is left out: part of it can be from
+    before the change."""
+    out, seen, started = [], {}, False
+    for x in ev:
+        k = x.get("event")
+        n = seen.get(k, 0)
+        seen[k] = n + 1
+        if started and until and k == until and n == until_nth:
+            break
+        if not started and k == kind and n == nth:
+            started = True
+        elif started and k == "stats":
+            out.append(round(x.get("peak", 0) / base_peak, 3))
+    return out[1:]
+
+
 def chains(ev):
     return [[os.path.basename(x["path"]) for x in c["effects"]] for c in of(ev, "chain")]
 
@@ -389,36 +408,38 @@ forget()
 
 # chain lists; add mid-play halves the level, remove restores it, neither costs a late block.
 forget()
-rc, r, err, ev = live([(0.5, "chain"), (1.0, "add test gain"), (2.6, "chain"), (3.5, "remove 1"), (3.6, "chain")],
-                      seconds=6)
+rc, r, err, ev = live([(0.5, "chain"), (1.0, "add test gain"), (3.5, "chain"), (4.0, "remove 1"), (4.1, "chain")],
+                      seconds=7.5)
 added = of(ev, "effect_added")
 check("chain lists the effects (none yet)", chains(ev)[:1] == [[]], str(of(ev, "chain")))
 check("add finds an effect by name and adds it", rc == 0 and len(added) == 1 and added[0]["index"] == 1
       and added[0]["path"] == TEST_GAIN, f"rc {rc}, {added}, {err.strip()[-300:]}")
 check("chain lists it", len(chains(ev)) == 3 and chains(ev)[1] == ["Test Gain.clap"]
       and of(ev, "chain")[1]["effects"][0]["format"] == "CLAP", str(of(ev, "chain")))
-check("it is heard at once (gain 0.5)", near_all(ratios(ev, 2.2, 3.4), 0.5), str(ratios(ev)))
+check("it is heard at once (gain 0.5)", near_all(levels_after(ev, "effect_added", until="effect_removed"), 0.5),
+      str(ratios(ev)))
 check("remove takes it out", len(of(ev, "effect_removed")) == 1 and chains(ev)[2:] == [[]], str(chains(ev)))
-check("and the level is back", near_all(ratios(ev, 4.6), 1.0), str(ratios(ev)))
+check("and the level is back", near_all(levels_after(ev, "effect_removed"), 1.0), str(ratios(ev)))
 check("adding and removing cost no late blocks", r.get("late", 1) <= LATE_OK and r.get("blocks", 0) > 900, str(r))
 
 # bypass toggles, with no late blocks.
 forget()
-rc, r, err, ev = live([(1.0, "bypass 1"), (3.5, "bypass 1")], "--then", GAIN, seconds=6)
+rc, r, err, ev = live([(1.0, "bypass 1"), (4.0, "bypass 1")], "--then", GAIN, seconds=7.5)
 byp = [x.get("bypassed") for x in of(ev, "effect_bypass")]
 check("bypass toggles", byp == [True, False], str(of(ev, "effect_bypass")))
-check("bypassed, it is not heard", near_all(ratios(ev, 2.2, 3.4), 1.0), str(ratios(ev)))
-check("on again, it is", near_all(ratios(ev, 4.7), 0.5), str(ratios(ev)))
+check("bypassed, it is not heard", near_all(levels_after(ev, "effect_bypass", 0, "effect_bypass", 1), 1.0),
+      str(ratios(ev)))
+check("on again, it is", near_all(levels_after(ev, "effect_bypass", 1), 0.5), str(ratios(ev)))
 check("bypassing costs no late blocks", r.get("late", 1) <= LATE_OK, str(r))
 
 # move reorders; add POS puts it there.
 forget()
 rc, r, err, ev = live([(0.5, "add echo gain"), (1.0, "add 1 test gain"), (1.5, "chain"), (2.0, "move 1 2"),
-                       (2.5, "chain"), (3.0, "move 2 1"), (3.5, "chain")], seconds=4.5)
+                       (2.5, "chain"), (3.0, "move 2 1"), (3.5, "chain")], seconds=6.5)
 check("add POS NAME adds it there", chains(ev)[:1] == [["Test Gain.clap", "Echo Gain.clap"]], str(chains(ev)))
 check("move reorders", chains(ev)[1:] == [["Echo Gain.clap", "Test Gain.clap"], ["Test Gain.clap", "Echo Gain.clap"]],
       str(chains(ev)))
-check("both are heard (a quarter)", near_all(ratios(ev, 2.2), 0.25), str(ratios(ev)))
+check("both are heard (a quarter)", near_all(levels_after(ev, "effect_added", 1), 0.25), str(ratios(ev)))
 check("moving costs no late blocks", r.get("late", 1) <= LATE_OK, str(r))
 
 # Names that do not do: unknown, ambiguous, an instrument; the chain stays as it was.
