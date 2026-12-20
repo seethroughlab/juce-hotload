@@ -37,6 +37,7 @@
 
 #include "copies.h"
 #include "discovery.h"
+#include "jucer.h"
 #include "helper_process.h"
 #include "installed.h"
 #include "ipc.h"
@@ -106,7 +107,7 @@ void usage() {
                  "    --fresh: the plugin as it starts, without its settings or the chain from last time\n"
                  "    --midi FILE: plays a MIDI file, over and over\n"
                  "    --vary: a groove changes a little on each repeat, with fills\n"
-                 "    inputs (for effects): silence, sine, noise, pulse\n"
+                 "    inputs (for effects): silence, sine, noise, pulse, live (the sound card's input)\n"
                  "    while it plays, type help and Enter for the commands: the groove, the tempo, the effects\n"
                  "  juce-hotload grooves\n"
                  "    lists the drum grooves\n"
@@ -181,13 +182,62 @@ bool configure(const BuildDir& b) {
     return ok;
 }
 
-// The build folders under `dir`, each asked for its targets. Returns false (having said why) when there is none.
+const char* exporter_label(const std::string& kind) {
+    if (kind == "XCODE_MAC") return "Projucer, Xcode";
+    if (kind == "VS2019") return "Projucer, Visual Studio 2019";
+    if (kind == "VS2022") return "Projucer, Visual Studio 2022";
+    if (kind == "VS2026") return "Projucer, Visual Studio 2026";
+    return "Projucer";
+}
+
+// A Projucer project's builds, for this computer's exporters. Returns false (having said why) when there is none.
+bool load_jucer(const Options& o, std::vector<BuildDir>* dirs, std::map<std::string, std::vector<Artifact>>* artifacts) {
+    const auto files = find_jucer_files(o.dir);
+    if (files.empty()) return false;
+    bool any = false;
+    for (const auto& f : files) {
+        std::string err;
+        auto p = read_jucer(f, &err);
+        if (!p) {
+            std::cerr << utf8(f) << ": " << err << ".\n";
+            continue;
+        }
+        if (p->type != "audioplug") {
+            std::cerr << utf8(f) << ": not a plugin project.\n";
+            continue;
+        }
+        bool here = false;
+        for (const auto& e : p->exporters) {
+            if (!exporter_builds_here(e.kind)) continue;
+            here = any = true;
+            BuildDir d;
+            d.build = e.folder;
+            d.source = f;
+            d.generator = exporter_label(e.kind);
+            dirs->push_back(d);
+            (*artifacts)[utf8(d.build)] = jucer_artifacts(*p, e);
+        }
+        if (!here)
+#if defined(__APPLE__)
+            std::cerr << utf8(f) << ": no Xcode (macOS) exporter. Add one in the Projucer, save, and build it in Xcode.\n";
+#else
+            std::cerr << utf8(f) << ": no Visual Studio exporter. Add one in the Projucer, save, and build it in Visual Studio.\n";
+#endif
+    }
+    return any;
+}
+
+// The build folders under `dir`, each asked for its targets, or else a Projucer project's. Returns false (having
+// said why) when there is none.
 bool load(const Options& o, std::vector<BuildDir>* dirs, std::map<std::string, std::vector<Artifact>>* artifacts) {
     *dirs = find_build_dirs(o.dir);
     if (dirs->empty()) {
-        std::cerr << "No CMake build folder found in " << utf8(o.dir)
-                  << " (looked two levels down). Configure the project once, e.g.\n"
-                     "  cmake -S . -B build\n";
+        if (load_jucer(o, dirs, artifacts)) return true;
+        if (!find_jucer_files(o.dir).empty()) return false;   // said why
+        std::cerr << "No CMake build folder or Projucer project found in " << utf8(o.dir)
+                  << " (looked two levels down). Configure a CMake project once, e.g.\n"
+                     "  cmake -S . -B build\n"
+                     "or open the folder with your .jucer file.\n";
         return false;
     }
     for (const auto& b : *dirs) {
@@ -739,6 +789,7 @@ int cmd_play(Options o) {
                 "library           the folder of MIDI files, in Finder",
                 "channel N         only that channel of the MIDI file; channel all",
                 "instrument NAME   an installed instrument played into your effect; instrument off",
+                "input NAME        what your effect hears: pulse, sine, noise, silence, or live (the sound card's input)",
                 "vary              each repeat a little different, on or off",
                 "chain             the effects, in order",
                 "add NAME          an installed effect (part of its name, or its full path) at the end",
@@ -839,6 +890,18 @@ int cmd_play(Options o) {
             say(o, {{"event", "library"}, {"folder", utf8(library_folder())}}, "The MIDI files are in " + utf8(library_folder()));
             if (o.windows && !o.as_json) open_outside(utf8(library_folder()));
             return;
+        }
+        if (cmd == "input") {
+            Source src;
+            if (!parse_source(tail, &src))
+                return command_error(line, "input takes pulse, sine, noise, silence or live");
+            std::string err;
+            if (!session->set_source(src, &err)) return command_error(line, "Can't change the input: " + err);
+            const bool plays_in = session->instrument() != nullptr;
+            return say(o, {{"event", "input"}, {"source", source_name(src)}},
+                       std::string(src == Source::Live ? "Your effect hears the sound card's input."
+                                                       : "Your effect hears " + std::string(source_name(src)) + ".") +
+                           (plays_in ? " (An instrument plays into it now; remove it to hear the input.)" : ""));
         }
         if (cmd == "transpose") {
             char* end = nullptr;

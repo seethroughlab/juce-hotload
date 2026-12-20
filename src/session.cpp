@@ -422,6 +422,13 @@ void Session::save_state() {
     last_save_ = std::chrono::steady_clock::now();
 }
 
+bool Session::set_source(Source src, std::string* error) {
+    if (!host_.set_source(src, error)) return false;
+    options_.source = src;
+    options_.source_set = true;
+    return true;
+}
+
 // Windows the user closed, and space pressed in a plugin's window (play/pause, as on the page).
 void Session::handle_events() {
     auto space = [this](const nlohmann::json& ev) {

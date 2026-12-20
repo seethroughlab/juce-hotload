@@ -189,8 +189,9 @@ function chain(){
  const c=$('chain'),key=JSON.stringify([S.plugin,S.source,S.playing,S.pattern,S.instrument?.name,S.instrument?.failed,S.effects?.map(e=>[e.name,e.bypassed,e.failed]),S.device]);
  if(key!==drawn){drawn=key;c.replaceChildren();
   const fx=S.plugin&&!S.plugin.instrument&&S.plugin.inputs>0,I=S.instrument,g=groupOf(S.playing),none=S.pattern==='none';
-  c.append(dev([el('b',{textContent:fx&&!I?'Test signal':none?'Your playing':(S.source||'')})],fx&&!I?'Into your effect':g&&!none?'Notes · '+g:'Notes',
-   fx&&!I?(S.source||''):none?'MIDI devices and pads':'Loops; choose another on the left',[]));
+  const live=S.source==='live',ins=fx&&!I?[el('div',{className:'row'},...[['Pulse','pulse'],['Sine','sine'],['Noise','noise'],['Live in','live']].map(([t,v])=>{const x=b(t,'input '+v,v==='live'?"Hear the sound card's input":'Hear '+v);x.disabled=S.source===v;return x}))]:[];
+  c.append(dev([el('b',{textContent:fx&&!I?(live?'Live input':'Test signal'):none?'Your playing':(S.source||'')})],fx&&!I?'Into your effect':g&&!none?'Notes · '+g:'Notes',
+   fx&&!I?(live?"The sound card's input":(S.source||'')):none?'MIDI devices and pads':'Loops; choose another on the left',ins));
   if(I)c.append(dev([dot(I.failed?' bad':'',I.failed?I.name+' crashed or hung':I.name+' is on'),el('b',{textContent:I.name})],
    'Instrument · '+(I.format||''),I.failed?'Crashed or hung: silent':'Plays into your effect',[cpu(0,'cpu-i'),
    el('div',{className:'row'},b('Open','instrument open','Open '+I.name),el('button',{textContent:'Change',onclick:()=>pick(1)}),b('Remove','instrument off','Remove '+I.name))],I.failed?'off':''));
