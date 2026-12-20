@@ -21,13 +21,16 @@ inline bool resizable() { return mode() && std::strcmp(mode(), "resizable") == 0
 inline uint32_t g_w = 320, g_h = 200;
 
 inline bool is_api_supported(const clap_plugin*, const char* api, bool floating) {
-    return !floating && (std::strcmp(api, CLAP_WINDOW_API_COCOA) == 0 || std::strcmp(api, CLAP_WINDOW_API_WIN32) == 0);
+    return !floating && (std::strcmp(api, CLAP_WINDOW_API_COCOA) == 0 || std::strcmp(api, CLAP_WINDOW_API_WIN32) == 0 ||
+                         std::strcmp(api, CLAP_WINDOW_API_X11) == 0);
 }
 inline bool get_preferred_api(const clap_plugin*, const char** api, bool* floating) {
-#ifdef _WIN32
+#if defined(_WIN32)
     *api = CLAP_WINDOW_API_WIN32;
-#else
+#elif defined(__APPLE__)
     *api = CLAP_WINDOW_API_COCOA;
+#else
+    *api = CLAP_WINDOW_API_X11;
 #endif
     *floating = false;
     return true;

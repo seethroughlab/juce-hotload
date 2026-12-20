@@ -33,6 +33,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -569,8 +570,22 @@ int main() {
         }
         if (!buf.empty()) ui::post([buf] { handle(buf); });
 #else
-        std::string line;
-        while (std::getline(std::cin, line)) ui::post([line] { handle(line); });
+        // Straight from the file descriptor too: glibc's exit() flushes every stdio stream and waits for the lock a
+        // thread blocked reading stdin holds.
+        std::string buf;
+        char chunk[4096];
+        for (;;) {
+            const ssize_t n = ::read(0, chunk, sizeof chunk);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            buf.append(chunk, size_t(n));
+            for (size_t nl; (nl = buf.find('\n')) != std::string::npos;) {
+                std::string line = buf.substr(0, nl);
+                buf.erase(0, nl + 1);
+                ui::post([line] { handle(line); });
+            }
+        }
+        if (!buf.empty()) ui::post([buf] { handle(buf); });
 #endif
         ui::post([] { finish(); });
     }).detach();

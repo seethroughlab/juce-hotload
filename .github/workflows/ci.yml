@@ -5,17 +5,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, windows-latest]   # a fixed macOS: macos-latest went unscheduled for hours (2026-12-14)
+        os: [macos-15, windows-latest, ubuntu-24.04]   # a fixed macOS: macos-latest went unscheduled for hours (2026-12-14)
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        # ALSA (MIDI input; sound is opened at run time), X11 (the plugin window), and Xvfb, a display for the tests.
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libx11-dev xvfb
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
       - name: Build
         run: cmake --build build --config Debug -j 4
       - name: Test
         # Shared runners stall now and then: a few late blocks are allowed (locally, none), and a failed suite gets
-        # one more try.
+        # one more try. On Linux the tests get a virtual display, for the plugin windows.
         env:
           JUCE_HOTLOAD_LATE_OK: "8"
-        run: ctest --test-dir build -C Debug --output-on-failure --repeat until-pass:2
+        shell: bash
+        run: |
+          run=""
+          if [ "$RUNNER_OS" = "Linux" ]; then run="xvfb-run -a"; fi
+          $run ctest --test-dir build -C Debug --output-on-failure --repeat until-pass:2

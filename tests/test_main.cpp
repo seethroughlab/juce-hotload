@@ -236,6 +236,14 @@ void test_snapshot_sees_changes() {
     CHECK(s1.exists && s1.files == 1 && s1.bytes == 3);
     write(b / "Contents" / "Resources" / "moduleinfo.json", "{}");
     CHECK(!(snapshot(b) == s1));
+    // A single-file plugin (a CLAP on Linux, or Windows) rebuilt with the same size: only its time changes. Linux's
+    // file clock counts from 2174, so the time is below zero there.
+    const fs::path one = root / "P.clap";
+    write(one, "same");
+    const auto o1 = snapshot(one);
+    fs::last_write_time(one, fs::last_write_time(one) + std::chrono::seconds(5));
+    const auto o2 = snapshot(one);
+    CHECK(o1.exists && o2.exists && o1.bytes == o2.bytes && o2.newest > o1.newest);
 }
 
 void test_build_copies() {

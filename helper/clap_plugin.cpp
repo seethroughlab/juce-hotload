@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -89,6 +90,10 @@ public:
         host_.get_extension = [](const clap_host*, const char* id) -> const void* {
             if (std::strcmp(id, CLAP_EXT_GUI) == 0) return &kHostGui;
             if (std::strcmp(id, CLAP_EXT_THREAD_CHECK) == 0) return &kThreadCheck;
+#if defined(__linux__)
+            if (std::strcmp(id, CLAP_EXT_POSIX_FD_SUPPORT) == 0) return &kFdSupport;
+            if (std::strcmp(id, CLAP_EXT_TIMER_SUPPORT) == 0) return &kTimerSupport;
+#endif
             return nullptr;
         };
         host_.request_restart = [](const clap_host*) {};
@@ -104,6 +109,12 @@ public:
 
     ~ClapPlugin() override {
         editor_destroy();
+#if defined(__linux__)
+        for (auto& [fd, id] : fds_) ui::stop(id);
+        for (auto& [t, id] : timers_) ui::stop(id);
+        fds_.clear();
+        timers_.clear();
+#endif
         alive_->store(false);
         deactivate();
         if (plugin_) plugin_->destroy(plugin_);
@@ -357,6 +368,56 @@ private:
     static bool is_audio_thread(const clap_host* h) { return std::this_thread::get_id() != of(h)->main_thread_; }
     static const clap_host_gui kHostGui;
     static const clap_host_thread_check kThreadCheck;
+#if defined(__linux__)
+    // Linux has no system-wide event loop: a plugin's GUI registers its file descriptors and timers here, and the
+    // helper's main loop (ui_linux.cpp) calls the plugin back.
+    static bool register_fd(const clap_host* h, int fd, clap_posix_fd_flags_t) {
+        ClapPlugin* self = of(h);
+        if (self->fds_.count(fd)) return false;
+        self->fds_[fd] = ui::watch_fd(fd, [self, fd] {
+            auto* ext = self->plugin_ ? static_cast<const clap_plugin_posix_fd_support*>(
+                                            self->plugin_->get_extension(self->plugin_, CLAP_EXT_POSIX_FD_SUPPORT))
+                                      : nullptr;
+            if (ext && ext->on_fd) ext->on_fd(self->plugin_, fd, CLAP_POSIX_FD_READ);
+        });
+        return true;
+    }
+    static bool modify_fd(const clap_host* h, int fd, clap_posix_fd_flags_t) { return of(h)->fds_.count(fd) > 0; }
+    static bool unregister_fd(const clap_host* h, int fd) {
+        ClapPlugin* self = of(h);
+        auto it = self->fds_.find(fd);
+        if (it == self->fds_.end()) return false;
+        ui::stop(it->second);
+        self->fds_.erase(it);
+        return true;
+    }
+    static bool register_timer(const clap_host* h, uint32_t period_ms, clap_id* timer_id) {
+        ClapPlugin* self = of(h);
+        if (!timer_id) return false;
+        const clap_id t = self->next_timer_++;
+        self->timers_[t] = ui::start_timer(int(std::max<uint32_t>(1, std::min<uint32_t>(period_ms, 1u << 30))), [self, t] {
+            auto* ext = self->plugin_ ? static_cast<const clap_plugin_timer_support*>(
+                                            self->plugin_->get_extension(self->plugin_, CLAP_EXT_TIMER_SUPPORT))
+                                      : nullptr;
+            if (ext && ext->on_timer) ext->on_timer(self->plugin_, t);
+        });
+        *timer_id = t;
+        return true;
+    }
+    static bool unregister_timer(const clap_host* h, clap_id timer_id) {
+        ClapPlugin* self = of(h);
+        auto it = self->timers_.find(timer_id);
+        if (it == self->timers_.end()) return false;
+        ui::stop(it->second);
+        self->timers_.erase(it);
+        return true;
+    }
+    static const clap_host_posix_fd_support kFdSupport;
+    static const clap_host_timer_support kTimerSupport;
+    std::map<int, int> fds_;          // fd -> the loop's id
+    std::map<clap_id, int> timers_;   // the plugin's timer id -> the loop's id
+    clap_id next_timer_ = 1;
+#endif
 
     std::thread::id main_thread_ = std::this_thread::get_id();   // made on the helper's main thread
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
@@ -379,6 +440,11 @@ const clap_host_gui ClapPlugin::kHostGui = {&ClapPlugin::gui_hints_changed, &Cla
                                              &ClapPlugin::gui_request_show, &ClapPlugin::gui_request_hide,
                                              &ClapPlugin::gui_closed};
 const clap_host_thread_check ClapPlugin::kThreadCheck = {&ClapPlugin::is_main_thread, &ClapPlugin::is_audio_thread};
+#if defined(__linux__)
+const clap_host_posix_fd_support ClapPlugin::kFdSupport = {&ClapPlugin::register_fd, &ClapPlugin::modify_fd,
+                                                            &ClapPlugin::unregister_fd};
+const clap_host_timer_support ClapPlugin::kTimerSupport = {&ClapPlugin::register_timer, &ClapPlugin::unregister_timer};
+#endif
 
 }   // namespace
 

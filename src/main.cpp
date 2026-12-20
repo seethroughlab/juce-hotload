@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -33,6 +34,8 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 #include "copies.h"
@@ -620,8 +623,24 @@ int cmd_play(Options o) {
                 line.clear();
             }
 #else
+        // Straight from the file descriptor too: glibc's exit() flushes every stdio stream and waits for the lock a
+        // thread blocked reading stdin holds.
+        char chunk[256];
         std::string line;
-        while (std::getline(std::cin, line)) push(line);
+        for (;;) {
+            const ssize_t n = ::read(0, chunk, sizeof chunk);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            for (ssize_t i = 0; i < n; ++i) {
+                if (chunk[i] != '\n') {
+                    line += chunk[i];
+                    continue;
+                }
+                push(std::move(line));
+                line.clear();
+            }
+        }
+        if (!line.empty()) push(std::move(line));
 #endif
         if (attached) push("quit");
     }).detach();

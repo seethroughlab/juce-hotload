@@ -1,7 +1,7 @@
 # juce-hotload
 
 A hot-reload host for JUCE plugin development: open your project once, then every build is picked up and played,
-on macOS and Windows. The host itself works with any VST3 or CLAP plugin, and Audio Units on macOS; finding your plugin from the project is
+on macOS, Windows and Linux. The host itself works with any VST3 or CLAP plugin, and Audio Units on macOS; finding your plugin from the project is
 JUCE-aware.
 
 juce-hotload is an independent community project, not affiliated with or endorsed by JUCE or Raw Material Software.
@@ -21,6 +21,11 @@ Download the latest release from [Releases](https://github.com/seethroughlab/juc
 - **Windows 10 or later** (64-bit): unzip `juce-hotload-<version>-Windows.zip` anywhere and run
   `juce-hotload.exe play path\to\your\project` from a terminal. The controls open in your browser. Windows may
   warn that the download is from an unknown publisher.
+- **Linux** (x86_64 or ARM64, glibc 2.34 or later: Ubuntu 22.04, Debian 12, Fedora 35 and newer), when there is a
+  Linux download: unpack `juce-hotload-<version>-Linux-<arch>.tar.gz` anywhere and run
+  `./juce-hotload play path/to/your/project`. The controls open in your browser. It plays through ALSA (or
+  PulseAudio or PipeWire, through their ALSA support), hears MIDI devices through the ALSA sequencer, and shows
+  plugin windows on X11 (on Wayland, through XWayland). Or build it (below).
 
 The first time, juce-hotload makes a MIDI library in `Music/juce-hotload/MIDI` (in your home folder) with 420
 patterns by instrument and genre; drop your own `.mid` files on the window, or into that folder, to add to it.
@@ -191,7 +196,9 @@ cmake --build build
 ctest --test-dir build
 ```
 
-C++20, CMake 3.22+, Python 3 for the tests; macOS 14.4 or later, or Windows 10 or later. Dependencies, fetched at
+C++20, CMake 3.22+, Python 3 for the tests; macOS 14.4 or later, Windows 10 or later, or Linux with the ALSA
+and X11 development packages (on Ubuntu: `sudo apt-get install build-essential cmake python3 libasound2-dev
+libx11-dev xvfb`; the window tests need a display, so run them as `xvfb-run -a ctest --test-dir build` without one). Dependencies, fetched at
 configure: [nlohmann/json](https://github.com/nlohmann/json), the
 [VST3 SDK](https://github.com/steinbergmedia/vst3sdk)'s interfaces and the [CLAP](https://github.com/free-audio/clap)
 headers (all MIT), and [miniaudio](https://github.com/mackron/miniaudio) for the sound card (public domain or
@@ -202,8 +209,7 @@ so they need no third-party plugin and no sound card (the window tests open real
 
 - Pitch bend, mod wheel and other controllers from a MIDI keyboard: only notes for now.
 - Installed Audio Units in the effect chain: your own plugin can be an Audio Unit, but the chain takes VST3 and CLAP.
-- The native window on Windows: the controls are a page in your browser there.
-- Linux.
+- The native window on Windows and Linux: the controls are a page in your browser there.
 
 Ideas and requests are welcome as [issues](https://github.com/seethroughlab/juce-hotload/issues).
 

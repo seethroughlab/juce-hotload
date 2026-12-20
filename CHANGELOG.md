@@ -12,6 +12,12 @@
 - **Audio Units (macOS).** Play your plugin's AU build with `--format au`, or open a project that builds only an
   AU. Each build is loaded straight from the build folder, never installed, and reloaded like the VST3: settings
   carried over, its own editor in the plugin window.
+- **Linux**: the app, the helper and the tests build and run on Linux (x86_64 and ARM64). Sound through ALSA (so
+  PulseAudio and PipeWire too), MIDI devices through the ALSA sequencer, plugin windows on X11, with the run loop
+  VST3 and CLAP editors need there (JUCE's included). The controls are the page in your browser, as on Windows.
+  `tools/package_linux.sh` makes a download; CI builds and tests on Ubuntu.
+- **Builds with CMake 3.22** as the README says (it needed 3.24).
+- A plugin rebuilt with the same size is noticed on every system (on Linux, file times are below zero).
 
 ## 0.1.1 (2026-12-19)
 

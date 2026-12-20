@@ -16,7 +16,9 @@ Snapshot snapshot(const fs::path& bundle) {
     auto add = [&](const fs::path& p) {
         std::error_code e;
         const auto t = fs::last_write_time(p, e);
-        if (!e) s.newest = std::max<std::int64_t>(s.newest, t.time_since_epoch().count());
+        // The first file sets it: the file clock's epoch is not 1970 everywhere (libstdc++ counts from 2174), so a
+        // real file's time can be below zero.
+        if (!e) s.newest = s.files == 0 ? t.time_since_epoch().count() : std::max<std::int64_t>(s.newest, t.time_since_epoch().count());
         const auto size = fs::file_size(p, e);
         if (!e) s.bytes += size;
         ++s.files;
