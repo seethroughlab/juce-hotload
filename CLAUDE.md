@@ -14,7 +14,7 @@ change it, not a DAW.
   plays), `midi_in`, `memory` (what's remembered per project), `keep` (recordings and session logs), `installed`.
   `main.cpp`: the commands (`targets`, `watch`, `play`, `grooves`, …) and the typed commands inside `play`.
 - `helper/`: `juce-hotload-helper`, one process per plugin: loads one VST3 or CLAP, renders offline or live, saves
-  and restores state, and shows the plugin's editor in a window of its own (`ui_mac.mm`, `ui_win.cpp`). Its protocol
+  and restores state, and shows the plugin's editor in a window of its own (`ui_mac.mm`, `ui_win.cpp`, `ui_linux.cpp`). Its protocol
   is at the top of `helper/main.cpp`; events it sends unasked (`window_closed`, `space`) are handled in
   `Session::handle_events`.
 - `window/main.mm`: the macOS window around the controls page (a WKWebView), and the app's front end.

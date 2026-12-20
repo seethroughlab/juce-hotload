@@ -50,7 +50,19 @@ fs::path binary_in(const fs::path& bundle) {
     }
     return bundle / "Contents" / archs[0] / bundle.filename();
 #else
-    return bundle / "Contents" / "x86_64-linux" / (stem.string() + ".so");
+    // The VST3 bundle's folder for this machine: x86_64-linux, aarch64-linux, i386-linux, ...
+#if defined(__aarch64__)
+    const char* arch = "aarch64-linux";
+#elif defined(__x86_64__)
+    const char* arch = "x86_64-linux";
+#elif defined(__i386__)
+    const char* arch = "i386-linux";
+#elif defined(__arm__)
+    const char* arch = "armv7l-linux";
+#else
+    const char* arch = "x86_64-linux";
+#endif
+    return bundle / "Contents" / arch / (stem.string() + ".so");
 #endif
 }
 

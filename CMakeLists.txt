@@ -11,10 +11,14 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 include(FetchContent)
+# Downloaded archives get the time they are unpacked, not the archive's (CMake 3.24's DOWNLOAD_EXTRACT_TIMESTAMP,
+# which CMake 3.22 does not know).
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
 FetchContent_Declare(json
     URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
-    URL_HASH SHA256=d6c65aca6b1ed68e7a182f4757257b107ae403032760ed6ef121c9d55e81757d
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+    URL_HASH SHA256=d6c65aca6b1ed68e7a182f4757257b107ae403032760ed6ef121c9d55e81757d)
 FetchContent_MakeAvailable(json)
 
 # Plugin SDKs, both MIT. Only the headers (and the SDK's base interface IDs) are used: no SDK CMake.
@@ -31,11 +35,10 @@ FetchContent_Declare(clap
     SOURCE_SUBDIR  _no_clap_cmake)
 FetchContent_MakeAvailable(vst3sdk clap)
 
-# miniaudio (public domain or MIT-0): the app's sound card, on CoreAudio and WASAPI.
+# miniaudio (public domain or MIT-0): the app's sound card, on CoreAudio, WASAPI and ALSA or PulseAudio.
 FetchContent_Declare(miniaudio
     URL https://github.com/mackron/miniaudio/archive/refs/tags/0.11.26.tar.gz
     URL_HASH SHA256=838ba55a21c9142adf7b76bdc4351e5cd8b7ae128f46b25ec25f94ae9969c600
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     SOURCE_SUBDIR _no_miniaudio_cmake)
 FetchContent_MakeAvailable(miniaudio)
 
@@ -94,7 +97,10 @@ elseif(WIN32)
     target_sources(juce-hotload-helper PRIVATE helper/ui_win.cpp)
     target_link_libraries(juce-hotload-helper PRIVATE user32 ole32)
 elseif(UNIX)
-    target_link_libraries(juce-hotload-helper PRIVATE dl)
+    # The plugin window is an X11 window (plugins on Linux embed into X11, also under Wayland through XWayland).
+    find_package(X11 REQUIRED)
+    target_sources(juce-hotload-helper PRIVATE helper/ui_linux.cpp)
+    target_link_libraries(juce-hotload-helper PRIVATE dl X11::X11)
 endif()
 if(MSVC)
     target_compile_options(juce-hotload-helper PRIVATE /W4 /utf-8)
@@ -126,6 +132,9 @@ if(APPLE)
 elseif(WIN32)
     target_compile_options(hotload_panel PRIVATE /utf-8)
     target_link_libraries(hotload_panel PRIVATE winmm shell32 ws2_32)
+elseif(UNIX)
+    find_package(ALSA REQUIRED)   # MIDI input through the ALSA sequencer
+    target_link_libraries(hotload_panel PRIVATE ALSA::ALSA)
 endif()
 
 if(APPLE)

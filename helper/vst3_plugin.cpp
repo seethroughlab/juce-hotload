@@ -28,6 +28,9 @@
 
 #include "module.h"
 #include "plugin.h"
+#if defined(__linux__)
+#include "ui.h"
+#endif
 
 namespace hotload {
 
@@ -335,10 +338,67 @@ const FIDString kPlatform = kPlatformTypeHWND;
 const FIDString kPlatform = kPlatformTypeX11EmbedWindowID;
 #endif
 
-// The window an editor is in, as the editor sees it: it asks here to be resized.
+#if defined(__linux__)
+// Linux has no system-wide event loop: an editor registers the file descriptors and timers its GUI runs on here,
+// and the helper's main loop (ui_linux.cpp) calls them back. JUCE's editors need it.
+class RunLoop : public HostObject<Linux::IRunLoop> {
+public:
+    ~RunLoop() override {
+        for (auto& [h, ids] : fds_) { for (int id : ids) ui::stop(id); h->release(); }
+        for (auto& [h, ids] : timers_) { for (int id : ids) ui::stop(id); h->release(); }
+    }
+    tresult PLUGIN_API queryInterface(const TUID want, void** obj) override {
+        return offer<Linux::IRunLoop>(want, obj) ? kResultOk : (*obj = nullptr, kNoInterface);
+    }
+    tresult PLUGIN_API registerEventHandler(Linux::IEventHandler* h, Linux::FileDescriptor fd) override {
+        if (!h) return kInvalidArgument;
+        if (!fds_.count(h)) h->addRef();
+        fds_[h].push_back(ui::watch_fd(fd, [h, fd] { h->onFDIsSet(fd); }));
+        return kResultTrue;
+    }
+    tresult PLUGIN_API unregisterEventHandler(Linux::IEventHandler* h) override {
+        auto it = fds_.find(h);
+        if (it == fds_.end()) return kResultFalse;
+        for (int id : it->second) ui::stop(id);
+        fds_.erase(it);
+        h->release();
+        return kResultTrue;
+    }
+    tresult PLUGIN_API registerTimer(Linux::ITimerHandler* h, Linux::TimerInterval ms) override {
+        if (!h) return kInvalidArgument;
+        if (!timers_.count(h)) h->addRef();
+        timers_[h].push_back(ui::start_timer(int(std::min<Linux::TimerInterval>(ms, 1u << 30)), [h] { h->onTimer(); }));
+        return kResultTrue;
+    }
+    tresult PLUGIN_API unregisterTimer(Linux::ITimerHandler* h) override {
+        auto it = timers_.find(h);
+        if (it == timers_.end()) return kResultFalse;
+        for (int id : it->second) ui::stop(id);
+        timers_.erase(it);
+        h->release();
+        return kResultTrue;
+    }
+
+private:
+    std::map<Linux::IEventHandler*, std::vector<int>> fds_;
+    std::map<Linux::ITimerHandler*, std::vector<int>> timers_;
+};
+#endif
+
+// The window an editor is in, as the editor sees it: it asks here to be resized (and on Linux, for the run loop).
 class PlugFrame : public HostObject<IPlugFrame> {
 public:
+#if defined(__linux__)
+    ~PlugFrame() override { run_loop_->release(); }
+#endif
     tresult PLUGIN_API queryInterface(const TUID want, void** obj) override {
+#if defined(__linux__)
+        if (same(want, Linux::IRunLoop::iid)) {
+            run_loop_->addRef();
+            *obj = static_cast<Linux::IRunLoop*>(run_loop_);
+            return kResultOk;
+        }
+#endif
         return offer<IPlugFrame>(want, obj) ? kResultOk : (*obj = nullptr, kNoInterface);
     }
     tresult PLUGIN_API resizeView(IPlugView* view, ViewRect* r) override {
@@ -348,6 +408,10 @@ public:
         return kResultTrue;
     }
     EditorListener* listener = nullptr;
+#if defined(__linux__)
+private:
+    RunLoop* run_loop_ = new RunLoop;
+#endif
 };
 
 // --- the plugin ---------------------------------------------------------------------------------------------------

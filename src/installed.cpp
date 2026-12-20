@@ -94,7 +94,9 @@ std::vector<fs::path> plugin_folders() {
         out.push_back(home / ".clap");
     }
     out.push_back("/usr/lib/vst3");
+    out.push_back("/usr/local/lib/vst3");
     out.push_back("/usr/lib/clap");
+    out.push_back("/usr/local/lib/clap");
 #endif
 #endif
     return out;

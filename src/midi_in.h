@@ -1,5 +1,6 @@
 #pragma once
-// Notes from the MIDI devices plugged into this computer: CoreMIDI on macOS, WinMM on Windows. Every device is heard
+// Notes from the MIDI devices plugged into this computer: CoreMIDI on macOS, WinMM on Windows, the ALSA sequencer
+// on Linux. Every device is heard
 // unless one is chosen; devices that come and go while it runs are picked up by tick().
 #include <functional>
 #include <memory>
