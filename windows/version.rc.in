@@ -1,0 +1,32 @@
+// The version information Windows shows in a program's Properties, and that code signing checks. CMake fills it in
+// for each program (juce_hotload_version_info in CMakeLists.txt).
+#include <winver.h>
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION     @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+ PRODUCTVERSION  @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+ FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+ FILEFLAGS       0
+ FILEOS          VOS_NT_WINDOWS32
+ FILETYPE        VFT_APP
+ FILESUBTYPE     0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName",      "See-through Lab"
+      VALUE "FileDescription",  "@JHL_FILE_DESCRIPTION@"
+      VALUE "FileVersion",      "@PROJECT_VERSION@"
+      VALUE "InternalName",     "@JHL_FILE_NAME@"
+      VALUE "LegalCopyright",   "Copyright (c) 2026 Jeff Crouse. MIT License."
+      VALUE "OriginalFilename", "@JHL_FILE_NAME@.exe"
+      VALUE "ProductName",      "juce-hotload"
+      VALUE "ProductVersion",   "@PROJECT_VERSION@"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

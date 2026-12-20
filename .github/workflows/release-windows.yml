@@ -1,0 +1,100 @@
+# Builds the Windows download for a release, from the release's tag, has its programs code-signed by SignPath, and
+# attaches the zip to the release. See CODE_SIGNING_POLICY.md.
+#
+# Runs when a release is published, or by hand (Actions > release-windows > Run workflow) for an existing tag. Until
+# the SIGNPATH_API_TOKEN secret is set, the zip is attached unsigned, as before.
+#
+# Settings (repository > Settings > Secrets and variables > Actions):
+#   secret   SIGNPATH_API_TOKEN          the CI user's API token from SignPath
+#   variable SIGNPATH_ORGANIZATION_ID    the SignPath organization id
+#   variable SIGNPATH_PROJECT_SLUG       default juce-hotload
+#   variable SIGNPATH_SIGNING_POLICY     default release-signing
+name: release-windows
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The release's tag, such as v0.2.0"
+        required: true
+      attach:
+        description: "Attach the zip to the release (off: build, sign and keep it as a workflow artifact only)"
+        type: boolean
+        default: true
+permissions:
+  contents: write   # to attach the zip to the release
+  actions: read     # for SignPath to fetch the unsigned artifact
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+      JUCE_HOTLOAD_LATE_OK: "8"   # shared runners stall now and then, as in ci.yml
+      GH_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - name: Build and test
+        id: build
+        run: |
+          version=${TAG#v}
+          NO_ZIP=1 tools/package_windows.sh "$version"
+          echo "name=juce-hotload-$version-Windows" >> "$GITHUB_OUTPUT"
+      - name: Upload the unsigned programs
+        id: unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.build.outputs.name }}-unsigned
+          path: dist/${{ steps.build.outputs.name }}/
+          if-no-files-found: error
+      - name: Sign
+        if: env.SIGNPATH_API_TOKEN != ''
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'juce-hotload' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY || 'release-signing' }}
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed/${{ steps.build.outputs.name }}
+      - name: Check the signatures
+        if: env.SIGNPATH_API_TOKEN != ''
+        shell: pwsh
+        run: |
+          foreach ($exe in Get-ChildItem "signed/${{ steps.build.outputs.name }}/*.exe") {
+            $s = Get-AuthenticodeSignature $exe.FullName
+            "{0}: {1} ({2})" -f $exe.Name, $s.Status, $s.SignerCertificate.Subject
+            if ($s.Status -ne 'Valid') { exit 1 }
+          }
+      - name: Zip
+        id: zip
+        run: |
+          name=${{ steps.build.outputs.name }}
+          if [ -n "$SIGNPATH_API_TOKEN" ]; then dir=signed; else dir=dist; echo "Not signed: no SIGNPATH_API_TOKEN"; fi
+          mkdir -p out
+          (cd "$dir" && powershell -NoProfile -Command "Compress-Archive -Path '$name' -DestinationPath '../out/$name.zip' -Force")
+          (cd out && sha256sum "$name.zip" | sed 's/ \*/  /' > "$name.zip.sha256" && cat "$name.zip.sha256")
+      - name: Keep the zip as a workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.build.outputs.name }}
+          path: out/
+      - name: Attach to the release
+        if: github.event_name == 'release' || inputs.attach
+        run: |
+          name=${{ steps.build.outputs.name }}
+          gh release upload "$TAG" "out/$name.zip" --clobber
+          # Put this zip's line in SHA256SUMS.txt, if the release has one.
+          if gh release download "$TAG" -p SHA256SUMS.txt -D sums 2>/dev/null; then
+            grep -v " $name.zip\$" sums/SHA256SUMS.txt > sums/new.txt || true
+            cat "out/$name.zip.sha256" >> sums/new.txt
+            mv sums/new.txt sums/SHA256SUMS.txt
+            gh release upload "$TAG" sums/SHA256SUMS.txt --clobber
+          fi

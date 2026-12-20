@@ -19,8 +19,9 @@ Download the latest release from [Releases](https://github.com/seethroughlab/juc
   It plays your plugin and reloads it each time you build. `juce-hotload.app/Contents/Helpers/juce-hotload` is the
   same tool for the terminal (below).
 - **Windows 10 or later** (64-bit): unzip `juce-hotload-<version>-Windows.zip` anywhere and run
-  `juce-hotload.exe play path\to\your\project` from a terminal. The controls open in your browser. Windows may
-  warn that the download is from an unknown publisher.
+  `juce-hotload.exe play path\to\your\project` from a terminal. The controls open in your browser. The Windows
+  programs are being set up for code signing through SignPath Foundation ([code signing policy](CODE_SIGNING_POLICY.md));
+  until a release is signed, Windows may warn that it is from an unknown publisher.
 - **Linux** (x86_64 or ARM64, glibc 2.34 or later: Ubuntu 22.04, Debian 12, Fedora 35 and newer):
   unpack `juce-hotload-<version>-Linux-<arch>.tar.gz` anywhere and run
   `./juce-hotload play path/to/your/project`. The controls open in your browser. It plays through ALSA (or
