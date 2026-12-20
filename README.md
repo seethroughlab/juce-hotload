@@ -209,7 +209,7 @@ so they need no third-party plugin and no sound card (the window tests open real
 
 - Pitch bend, mod wheel and other controllers from a MIDI keyboard: only notes for now.
 - Installed Audio Units in the effect chain: your own plugin can be an Audio Unit, but the chain takes VST3 and CLAP.
-- The native window on Windows: the controls are a page in your browser there.
+- The native window on Windows and Linux: the controls are a page in your browser there.
 
 Ideas and requests are welcome as [issues](https://github.com/seethroughlab/juce-hotload/issues).
 
