@@ -84,6 +84,17 @@ add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/midi-library.stamp
 add_custom_target(midi_library ALL DEPENDS ${CMAKE_BINARY_DIR}/midi-library.stamp)
 
 # The helper: one process per build, loading one plugin. Never linked into the app.
+# Windows: each program carries its name and version (windows/version.rc.in), shown in its Properties and checked when
+# it is code-signed.
+function(juce_hotload_version_info target description)
+    if(WIN32)
+        set(JHL_FILE_NAME ${target})
+        set(JHL_FILE_DESCRIPTION "${description}")
+        configure_file(${CMAKE_CURRENT_SOURCE_DIR}/windows/version.rc.in ${CMAKE_CURRENT_BINARY_DIR}/${target}.rc @ONLY)
+        target_sources(${target} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/${target}.rc)
+    endif()
+endfunction()
+
 add_executable(juce-hotload-helper
     helper/main.cpp helper/module.cpp helper/vst3_plugin.cpp helper/vst3_iids.cpp helper/clap_plugin.cpp
     ${vst3sdk_SOURCE_DIR}/pluginterfaces/base/coreiids.cpp)
@@ -152,6 +163,8 @@ add_executable(juce-hotload src/main.cpp)
 target_link_libraries(juce-hotload PRIVATE hotload_panel)
 target_link_libraries(juce-hotload PRIVATE hotload_live)
 add_dependencies(juce-hotload juce-hotload-helper)
+juce_hotload_version_info(juce-hotload "juce-hotload: plays your plugin and reloads it on every build")
+juce_hotload_version_info(juce-hotload-helper "juce-hotload helper: runs one plugin for juce-hotload")
 if(APPLE)
     # The controls in a window of their own, beside the app. (Elsewhere they open in the browser.)
     add_executable(juce-hotload-window window/main.mm)

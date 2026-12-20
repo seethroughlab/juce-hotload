@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **The Windows download is built by GitHub Actions** from the release's tag (`release-windows.yml`), ready to have
+  its programs signed through SignPath Foundation once the project is accepted (`CODE_SIGNING_POLICY.md`).
+- **The Windows programs carry their name and version**, shown in their Properties.
+
 ## 0.2.0 (2026-12-20)
 
 - **Projucer projects.** Open the folder with your `.jucer` file (or the file itself), and build in Xcode or
