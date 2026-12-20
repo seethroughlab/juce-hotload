@@ -214,6 +214,13 @@ so they need no third-party plugin and no sound card (the window tests open real
 
 Ideas and requests are welcome as [issues](https://github.com/seethroughlab/juce-hotload/issues).
 
+## Code signing policy
+
+The macOS app is signed and notarized with an Apple Developer ID. For the Windows programs: free code signing
+provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)
+(being set up). What is signed, how, by whom, and the privacy statement are in the
+[code signing policy](CODE_SIGNING_POLICY.md).
+
 ## Licence
 
 MIT.
