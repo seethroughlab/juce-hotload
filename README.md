@@ -6,8 +6,9 @@ JUCE-aware.
 
 juce-hotload is an independent community project, not affiliated with or endorsed by JUCE or Raw Material Software.
 
-Built so far: **finding your plugin, noticing new builds** (milestone 1), and milestone 2: **each build in its own
-helper**, **played live**, **reloaded on every build**, with **the plugin's window** and **effects after it**.
+New to JUCE? [Your first plugin with juce-hotload](docs/getting-started.md) takes JUCE's own example plugin from
+download to hearing your first change, in about five minutes. [How it works](docs/how-it-works.md) explains what
+happens on each build, and [CONTRIBUTING](CONTRIBUTING.md) how to build it, test it and report a problem.
 
 ## Get it
 
@@ -200,7 +201,7 @@ so they need no third-party plugin and no sound card (the window tests open real
 - The native window on Windows: the controls are a page in your browser there.
 - Linux.
 
-See the design doc for what is planned.
+Ideas and requests are welcome as [issues](https://github.com/seethroughlab/juce-hotload/issues).
 
 ## Licence
 
