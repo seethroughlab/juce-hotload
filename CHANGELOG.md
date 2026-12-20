@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-20)
 
 - **Projucer projects.** Open the folder with your `.jucer` file (or the file itself), and build in Xcode or
   Visual Studio as usual: juce-hotload works out where each configuration's plugin is built, by the Projucer's own
