@@ -21,8 +21,8 @@ Download the latest release from [Releases](https://github.com/seethroughlab/juc
 - **Windows 10 or later** (64-bit): unzip `juce-hotload-<version>-Windows.zip` anywhere and run
   `juce-hotload.exe play path\to\your\project` from a terminal. The controls open in your browser. Windows may
   warn that the download is from an unknown publisher.
-- **Linux** (x86_64 or ARM64, glibc 2.34 or later: Ubuntu 22.04, Debian 12, Fedora 35 and newer), when there is a
-  Linux download: unpack `juce-hotload-<version>-Linux-<arch>.tar.gz` anywhere and run
+- **Linux** (x86_64 or ARM64, glibc 2.34 or later: Ubuntu 22.04, Debian 12, Fedora 35 and newer):
+  unpack `juce-hotload-<version>-Linux-<arch>.tar.gz` anywhere and run
   `./juce-hotload play path/to/your/project`. The controls open in your browser. It plays through ALSA (or
   PulseAudio or PipeWire, through their ALSA support), hears MIDI devices through the ALSA sequencer, and shows
   plugin windows on X11 (on Wayland, through XWayland). Or build it (below).
