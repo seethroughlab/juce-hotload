@@ -18,6 +18,9 @@ on:
       tag:
         description: "The release's tag, such as v0.2.0"
         required: true
+      ref:
+        description: "Build this branch or commit instead of the tag (for a test run: leave attach off)"
+        required: false
       attach:
         description: "Attach the zip to the release (off: build, sign and keep it as a workflow artifact only)"
         type: boolean
@@ -39,7 +42,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ inputs.ref || env.TAG }}
       - name: Build and test
         id: build
         run: |
