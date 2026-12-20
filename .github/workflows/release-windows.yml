@@ -82,7 +82,9 @@ jobs:
           name=${{ steps.build.outputs.name }}
           if [ -n "$SIGNPATH_API_TOKEN" ]; then dir=signed; else dir=dist; echo "Not signed: no SIGNPATH_API_TOKEN"; fi
           mkdir -p out
-          (cd "$dir" && powershell -NoProfile -Command "Compress-Archive -Path '$name' -DestinationPath '../out/$name.zip' -Force")
+          # Windows' own tar writes the zip's paths with forward slashes (Compress-Archive in Windows PowerShell 5
+          # doesn't, and some unzip tools on macOS and Linux then make odd file names).
+          (cd "$dir" && "$SYSTEMROOT/System32/tar.exe" -a -cf "../out/$name.zip" "$name")
           (cd out && sha256sum "$name.zip" | sed 's/ \*/  /' > "$name.zip.sha256" && cat "$name.zip.sha256")
       - name: Keep the zip as a workflow artifact
         uses: actions/upload-artifact@v4

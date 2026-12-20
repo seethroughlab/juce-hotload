@@ -29,6 +29,8 @@ cp LICENSE "$OUT/LICENSE.txt"
 cp THIRD_PARTY_NOTICES.md README.md CHANGELOG.md "$OUT/"
 # NO_ZIP=1 stops here: the release workflow has the programs signed first, then zips the folder.
 if [ "${NO_ZIP:-}" = 1 ]; then echo "$OUT"; exit 0; fi
-(cd "$ROOT/dist" && powershell -NoProfile -Command "Compress-Archive -Path '$NAME' -DestinationPath '$NAME.zip' -Force")
+# Windows' own tar (bsdtar, in Windows 10 and later), not PowerShell's Compress-Archive: Windows PowerShell 5 writes
+# the paths in the zip with backslashes, which some unzip tools on macOS and Linux turn into odd file names.
+(cd "$ROOT/dist" && "$SYSTEMROOT/System32/tar.exe" -a -cf "$NAME.zip" "$NAME")
 sha256sum "$OUT.zip" | tee "$OUT.zip.sha256"
 echo "$OUT.zip"
