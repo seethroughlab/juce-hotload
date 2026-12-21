@@ -1,5 +1,8 @@
 # Code signing policy
 
+**Not in effect yet.** The Windows programs are not code-signed for now. This is the policy that will apply once
+juce-hotload is accepted by SignPath Foundation: until then, nothing is signed with their certificate.
+
 Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by
 [SignPath Foundation](https://signpath.org/).
 
