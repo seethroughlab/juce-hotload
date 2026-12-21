@@ -20,8 +20,8 @@ Download the latest release from [Releases](https://github.com/seethroughlab/juc
   same tool for the terminal (below).
 - **Windows 10 or later** (64-bit): unzip `juce-hotload-<version>-Windows.zip` anywhere and run
   `juce-hotload.exe play path\to\your\project` from a terminal. The controls open in your browser. The Windows
-  programs are being set up for code signing through SignPath Foundation ([code signing policy](CODE_SIGNING_POLICY.md));
-  until a release is signed, Windows may warn that it is from an unknown publisher.
+  programs aren't code-signed yet, so Windows may warn that they are from an unknown publisher (in SmartScreen,
+  **More info**, then **Run anyway**).
 - **Linux** (x86_64 or ARM64, glibc 2.34 or later: Ubuntu 22.04, Debian 12, Fedora 35 and newer):
   unpack `juce-hotload-<version>-Linux-<arch>.tar.gz` anywhere and run
   `./juce-hotload play path/to/your/project`. The controls open in your browser. It plays through ALSA (or
@@ -216,10 +216,9 @@ Ideas and requests are welcome as [issues](https://github.com/seethroughlab/juce
 
 ## Code signing policy
 
-The macOS app is signed and notarized with an Apple Developer ID. For the Windows programs: free code signing
-provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)
-(being set up). What is signed, how, by whom, and the privacy statement are in the
-[code signing policy](CODE_SIGNING_POLICY.md).
+The macOS app is signed and notarized with an Apple Developer ID. The Windows programs aren't signed yet: they are
+built by GitHub Actions from each release's tag, ready to be signed once a certificate is in place. The policy that
+will apply then, and the privacy statement, are in the [code signing policy](CODE_SIGNING_POLICY.md).
 
 ## Licence
 
